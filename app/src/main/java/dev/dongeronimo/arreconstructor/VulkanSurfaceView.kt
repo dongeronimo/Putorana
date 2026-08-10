@@ -2,9 +2,12 @@ package dev.dongeronimo.arreconstructor
 
 import android.content.Context
 import android.util.AttributeSet
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewConfiguration
+import kotlin.math.abs
 
 /**
  * The window Vulkan draws into.
@@ -102,6 +105,44 @@ class VulkanSurfaceView @JvmOverloads constructor(
 
         renderThread?.surfaceChanged(format, width, height)
     }
+
+    /**
+     * A tap becomes a raycast; see [NativeRenderer.tap].
+     *
+     * ACTION_UP and not ACTION_DOWN, and only when the finger stayed within the
+     * platform's touch slop of where it landed. Otherwise every drag would end
+     * in a spawn, and dragging is what the gesture will be needed for the moment
+     * anything can be moved after it is placed.
+     *
+     * Normalising here rather than natively is the point of doing it in this
+     * class at all: [getWidth] and [getHeight] are this view's, which is the
+     * same space [MotionEvent.getX] reports in, and no other copy of those
+     * numbers can be picked by mistake.
+     */
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val slop = ViewConfiguration.get(context).scaledTouchSlop
+                val moved = abs(event.x - downX) > slop || abs(event.y - downY) > slop
+                // A view mid-layout can report zero, and dividing by it would
+                // send native a NaN that survives all the way to a node position.
+                if (!moved && width > 0 && height > 0) {
+                    renderThread?.tap(event.x / width, event.y / height)
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    /** Where the current gesture started, in this view's pixels. */
+    private var downX = 0f
+    private var downY = 0f
 
     /**
      * Blocking, by way of [RenderThread.shutdown]. Returning from here tells

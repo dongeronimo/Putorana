@@ -30,6 +30,13 @@ namespace putorana::behaviours {
     public:
         // The behavour must know it's owning node.
         BaseBehaviour(putorana::graphics::Node* node);
+        // Virtual, because every behaviour is owned through a
+        // unique_ptr<BaseBehaviour> and destroyed through it. Without this the
+        // subclass's destructor never runs, which was invisible while
+        // RotationBehaviour was the only one and held nothing but a glm::vec3,
+        // and stops being invisible the moment a behaviour owns a container.
+        // The compiler said so all along: -Wdelete-abstract-non-virtual-dtor.
+        virtual ~BaseBehaviour() = default;
         // Will be false until Start runs.
         bool alreadyStarted()const {return _alreadyStarted;}
         // Do we have late update function?

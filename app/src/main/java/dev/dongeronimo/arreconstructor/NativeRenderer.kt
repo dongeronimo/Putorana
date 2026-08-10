@@ -80,6 +80,24 @@ object NativeRenderer {
     external fun drawFrame(frameTimeNanos: Long)
 
     /**
+     * The user tapped the view. [x] and [y] are NORMALISED against the view's
+     * own width and height: (0,0) is its top left corner, (1,1) its bottom
+     * right.
+     *
+     * Normalised rather than pixels because native has no trustworthy copy of
+     * the view's size. It is told the window's dimensions in [surfaceChanged],
+     * but the swapchain's extent comes from the surface's currentExtent, and on
+     * a rotated phone those two have their width and height swapped. Dividing
+     * here, where the MotionEvent and the View that produced it are both in
+     * hand, is the version that cannot pick the wrong one.
+     *
+     * Recorded and returned from, like [setWorld]: the raycast happens inside
+     * the next [drawFrame], because it reads world matrices that only that frame
+     * brings up to date.
+     */
+    external fun tap(x: Float, y: Float)
+
+    /**
      * Switches the scene. [worldId] is [WorldId.nativeId]; an id the renderer
      * does not know is logged and ignored, leaving the current scene up.
      *

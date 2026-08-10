@@ -180,6 +180,16 @@ Subsystem::~Subsystem() {
     if (pose_ != nullptr) {
         ArPose_destroy(Pose(pose_));
     }
+    // Before the session, which owns it. Detach then release: detach stops
+    // ARCore tracking it, release drops our reference, and the two are separate
+    // calls because an anchor can outlive the app's interest in it.
+    if (anchor_ != nullptr) {
+        ArAnchor* anchor = static_cast<ArAnchor*>(anchor_);
+        if (session_ != nullptr) {
+            ArAnchor_detach(Session(session_), anchor);
+        }
+        ArAnchor_release(anchor);
+    }
     if (arFrame_ != nullptr) {
         ArFrame_destroy(Frame(arFrame_));
     }
@@ -269,12 +279,93 @@ void Subsystem::Update() {
     // so the two are read separately and a frame with no picture is still a
     // perfectly good frame to take a projection matrix from.
     ReadCamera();
+    UpdateAnchor();
     hasFrame_ = true;
     ReadCameraImage();
     // After ReadCamera, and that is an ordering requirement rather than a
     // preference: the depth intrinsics are derived by rescaling the CPU image's,
     // so frame_.imageIntrinsics has to be this frame's before this runs.
     ReadDepthImage();
+}
+
+void Subsystem::UpdateAnchor() {
+    ArSession* session = Session(session_);
+
+    // Nothing to place an anchor against, and nothing to believe about one that
+    // already exists: a frame where ARCore does not know where the device is
+    // cannot say where anything else is either.
+    if (!frame_.tracking) {
+        frame_.anchorTracking = false;
+        return;
+    }
+
+    if (anchor_ == nullptr) {
+        // At the camera's POSITION with identity rotation, rather than at the
+        // camera's pose. ARCore's world frame is gravity aligned and the voxel
+        // grid is axis aligned to whatever frame it is handed, so taking the
+        // camera's rotation would tilt the grid by however the phone happened to
+        // be held on this one frame. Taking the position keeps the anchor near
+        // the geometry, which is where its correction is most accurate.
+        const float raw[7] = {0.0f, 0.0f, 0.0f, 1.0f,
+                              frame_.sensorPose.translation[0],
+                              frame_.sensorPose.translation[1],
+                              frame_.sensorPose.translation[2]};
+        ArPose* origin = nullptr;
+        ArPose_create(session, raw, &origin);
+
+        ArAnchor* anchor = nullptr;
+        const ArStatus status = ArSession_acquireNewAnchor(session, origin, &anchor);
+        ArPose_destroy(origin);
+
+        if (status != AR_SUCCESS) {
+            // Not fatal and not worth a per-frame line: the next frame tries
+            // again, and until one succeeds anchorTracking stays false, which is
+            // exactly the "do not integrate yet" state.
+            frame_.anchorTracking = false;
+            return;
+        }
+        anchor_ = anchor;
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "reconstruction anchor placed at (%.3f, %.3f, %.3f)",
+                            raw[4], raw[5], raw[6]);
+    }
+
+    ArAnchor* anchor = static_cast<ArAnchor*>(anchor_);
+
+    // Re-read every frame, and this read IS the mechanism the whole change
+    // exists for: when ARCore repositions its world frame, the anchor's pose in
+    // that frame is what moves to compensate. Caching it would reintroduce the
+    // bug in a slower form.
+    ArTrackingState anchorState = AR_TRACKING_STATE_STOPPED;
+    ArAnchor_getTrackingState(session, anchor, &anchorState);
+    frame_.anchorTracking = anchorState == AR_TRACKING_STATE_TRACKING;
+    if (!frame_.anchorTracking) {
+        return;
+    }
+
+    ArAnchor_getPose(session, anchor, Pose(pose_));
+    ReadPoseInto(session, Pose(pose_), frame_.anchorPose);
+
+    // RECONPROBE, on a change rather than per frame. The anchor is CREATED with
+    // identity rotation, but nothing promises ARCore hands the same rotation
+    // back, and the difference is not cosmetic: the voxel grid is axis aligned
+    // to whatever frame this pose defines, so a rotated anchor makes a flat wall
+    // cut diagonally across chunks instead of lying along them. That multiplies
+    // the chunks a frustum touches, and integration is per voxel of every chunk
+    // it touches.
+    const float* q = frame_.anchorPose.rotation;
+    const float identityDot = std::fabs(q[3]);
+    if (std::fabs(identityDot - lastAnchorIdentityDot_) > 0.01f) {
+        lastAnchorIdentityDot_ = identityDot;
+        // 1.0 is identity. Anything below it is a real rotation, and the angle
+        // is what the grid is skewed by.
+        const float angleDegrees =
+                2.0f * std::acos(std::min(1.0f, identityDot)) * 180.0f / 3.14159265f;
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "RECONPROBE anchor rotation (%.4f, %.4f, %.4f, %.4f) = %.1f deg off "
+                            "identity; the voxel grid is aligned to THIS, not to gravity",
+                            q[0], q[1], q[2], q[3], angleDegrees);
+    }
 }
 
 void Subsystem::SetClipPlanes(float nearPlane, float farPlane) {

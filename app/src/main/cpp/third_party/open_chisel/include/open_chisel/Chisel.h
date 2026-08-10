@@ -43,6 +43,15 @@ namespace chisel
 
             inline const ChunkManager& GetChunkManager() const { return chunkManager; }
             inline ChunkManager& GetMutableChunkManager() { return chunkManager; }
+
+            // LOCAL MODIFICATION: what the last IntegrateDepthScan actually did,
+            // for the probe in putorana::recon. Integration walks every voxel of
+            // every chunk the frustum touches, so these are the numbers the cost
+            // is a function of; the map's total chunk count is not.
+            inline size_t GetLastChunksTouched() const { return lastChunksTouched; }
+            inline size_t GetLastChunksDiscarded() const { return lastChunksDiscarded; }
+            inline float GetLastFrustumNear() const { return lastFrustumNear; }
+            inline float GetLastFrustumFar() const { return lastFrustumFar; }
             inline void SetChunkManager(const ChunkManager& manager) { chunkManager = manager; }
 
             void IntegratePointCloud(const ProjectionIntegrator& integrator,
@@ -55,8 +64,6 @@ namespace chisel
                                                               const Transform& extrinsic,
                                                               const PinholeCamera& camera)
             {
-                    printf("CHISEL: Integrating a scan\n");
-
                     DataType minimum, maximum, mean;
                     depthImage->GetStats(minimum, maximum, mean);
 
@@ -69,6 +76,21 @@ namespace chisel
 
                     ChunkIDList chunksIntersecting;
                     chunkManager.GetChunkIDsIntersecting(frustum, &chunksIntersecting);
+
+                    // LOCAL MODIFICATION: the numbers that actually drive this
+                    // call's cost, recorded for the probe in Reconstruction.
+                    //
+                    // Integration is per VOXEL of every chunk the frustum
+                    // touches, so `chunks touched` is the quantity to watch, and
+                    // it is not the same as the chunk count the map holds: the
+                    // frustum reaches chunks that hold nothing, and allocates
+                    // them. The near and far planes come from the depth image's
+                    // own min and max, which is why the frustum (and so this
+                    // count) grows with whatever the sensor happened to see
+                    // furthest this frame.
+                    lastChunksTouched = chunksIntersecting.size();
+                    lastFrustumNear = static_cast<float>(minimum);
+                    lastFrustumFar = static_cast<float>(maximum);
 
                     std::mutex mutex;
                     ChunkIDList garbageChunks;
@@ -110,7 +132,11 @@ namespace chisel
                         mutex.unlock();
                     }
                     //);
-                    printf("CHISEL: Done with scan\n");
+                    // LOCAL MODIFICATION: chunks the frustum reached that held
+                    // nothing and are being handed straight back. A large share
+                    // here is wasted work: every one of them was allocated and
+                    // had all of its voxels projected before being discarded.
+                    lastChunksDiscarded = garbageChunks.size();
                     GarbageCollect(garbageChunks);
                     //chunkManager.PrintMemoryStatistics();
             }
@@ -192,6 +218,12 @@ namespace chisel
         protected:
             ChunkManager chunkManager;
             ChunkSet meshesToUpdate;
+
+            // LOCAL MODIFICATION: see the getters above.
+            size_t lastChunksTouched = 0;
+            size_t lastChunksDiscarded = 0;
+            float lastFrustumNear = 0.0f;
+            float lastFrustumFar = 0.0f;
 
     };
     typedef std::shared_ptr<Chisel> ChiselPtr;

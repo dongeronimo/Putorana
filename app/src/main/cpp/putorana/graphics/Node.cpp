@@ -297,7 +297,16 @@ glm::mat4 Node::ComputeWorldMatrix() const {
 
     void Node::runBehavioursLateUpdate(float dt) {
         for(auto b:behaviours) {
-            b->runLateUpdate(dt);
+            //The guard is not redundant, and BaseBehaviour::runLateUpdate's
+            //comment claiming otherwise was true only for a node with exactly
+            //one behaviour. hasLateUpdate() below is per BEHAVIOUR;
+            //anyBehaviourHasLateUpdate, which is what puts this node on the
+            //late list, is per NODE. A node holding a spin and a picker would
+            //therefore reach here for both and dereference the spin's empty
+            //optional.
+            if(b->hasLateUpdate()) {
+                b->runLateUpdate(dt);
+            }
         }
     }
 

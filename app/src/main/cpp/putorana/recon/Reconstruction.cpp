@@ -65,6 +65,52 @@ chisel::Transform ToExtrinsic(const ar::CameraPose& pose) {
 }
 
 /**
+ * `pose`, which is in ARCore world space, expressed relative to `anchor`.
+ *
+ * This is the one line that makes the voxel grid immune to ARCore moving its own
+ * world frame. Everything downstream keeps working in whatever space it is
+ * handed, so applying the change here means the grid, the chunk origins and the
+ * raycast all move together by construction rather than by three agreeing edits.
+ *
+ * Composing inverse(anchor) with pose, for rigid transforms:
+ *
+ *     q = conj(qa) * qp
+ *     t = conj(qa) * (tp - ta)
+ *
+ * The full quaternion inverse, and not just the translation difference, even
+ * though Subsystem places the anchor with identity rotation. ARCore's correction
+ * to an anchor is free to include rotation, and that correction is precisely the
+ * event this exists to absorb, so assuming the rotation stays identity would
+ * break it exactly when it matters.
+ * */
+ar::CameraPose RelativeTo(const ar::CameraPose& anchor, const ar::CameraPose& pose) {
+    // w FIRST for Eigen, LAST in ARCore's raw array. Same swap as ToExtrinsic.
+    const Eigen::Quaternionf anchorRotation(anchor.rotation[3], anchor.rotation[0],
+                                            anchor.rotation[1], anchor.rotation[2]);
+    const Eigen::Quaternionf poseRotation(pose.rotation[3], pose.rotation[0], pose.rotation[1],
+                                          pose.rotation[2]);
+    const Eigen::Quaternionf inverseAnchor = anchorRotation.conjugate();
+
+    const Eigen::Vector3f anchorTranslation(anchor.translation[0], anchor.translation[1],
+                                            anchor.translation[2]);
+    const Eigen::Vector3f poseTranslation(pose.translation[0], pose.translation[1],
+                                          pose.translation[2]);
+
+    const Eigen::Quaternionf rotation = inverseAnchor * poseRotation;
+    const Eigen::Vector3f translation = inverseAnchor * (poseTranslation - anchorTranslation);
+
+    ar::CameraPose out;
+    out.rotation[0] = rotation.x();
+    out.rotation[1] = rotation.y();
+    out.rotation[2] = rotation.z();
+    out.rotation[3] = rotation.w();
+    out.translation[0] = translation.x();
+    out.translation[1] = translation.y();
+    out.translation[2] = translation.z();
+    return out;
+}
+
+/**
  * This frame's camera image, plus the map from a depth pixel to a pixel of it.
  *
  * Returns a default-constructed (invalid) image when there is nothing usable, and
@@ -268,6 +314,24 @@ struct Reconstruction::Impl {
     uint32_t integrationsInWindow = 0;
 
     /**
+     * What integration actually walked, over the same window.
+     *
+     * The cost of Integrate is chunks-touched times 4096 voxels, each projected
+     * and bounds-tested, so this is the quantity the milliseconds are a function
+     * of. Chunk count of the MAP is not: the frustum reaches chunks that hold
+     * nothing and allocates them, and a small map viewed from far away can touch
+     * more of them than a large map viewed up close.
+     *
+     * Kept separately from the map's own counters precisely so the two can be
+     * compared, since assuming they moved together is what made a whole
+     * afternoon of measurements unreadable.
+     * */
+    uint64_t chunksTouchedTotal = 0;
+    uint64_t chunksDiscardedTotal = 0;
+    float lastFrustumNear = 0.0f;
+    float lastFrustumFar = 0.0f;
+
+    /**
      * Marching cubes cost, per chunk, over a window of chunks rather than frames.
      *
      * Separate from the integration timer above because the two are budgeted
@@ -375,7 +439,13 @@ void Reconstruction::Integrate(const ar::CameraFrame& frame) {
     // The SENSOR pose, never the display one. See ToExtrinsic, and the note on
     // CameraFrame::sensorPose: the two differ by a multiple of 90 degrees about
     // the view axis, and the display one lays the reconstructed room on its side.
-    const ar::CameraPose& pose = frame.sensorPose;
+    //
+    // Expressed relative to the anchor, which is what puts the whole voxel grid
+    // in ANCHOR SPACE rather than in ARCore's world space. Every coordinate this
+    // class hands out afterwards is in that space too: chunk origins, and the
+    // hits from RaycastSurface. Whoever draws or picks owes the anchor transform
+    // on the way back out; OpenChiselWorld does it by parenting the chunk nodes.
+    const ar::CameraPose pose = RelativeTo(frame.anchorPose, frame.sensorPose);
 
     // Dropped on ENTRY, before any of the early returns below, and this is the
     // half of the colour lifetime that has to be unconditional.
@@ -693,6 +763,10 @@ void Reconstruction::Integrate(const ar::CameraFrame& frame) {
     impl.chisel->IntegrateDepthScan<float>(impl.integrator, impl.depth, ToExtrinsic(pose),
                                            impl.camera);
     const auto integrateEnded = std::chrono::steady_clock::now();
+    impl.chunksTouchedTotal += impl.chisel->GetLastChunksTouched();
+    impl.chunksDiscardedTotal += impl.chisel->GetLastChunksDiscarded();
+    impl.lastFrustumNear = impl.chisel->GetLastFrustumNear();
+    impl.lastFrustumFar = impl.chisel->GetLastFrustumFar();
     impl.carvedVoxels += impl.integrator.GetCarvedVoxels();
     impl.clearedVoxels += impl.integrator.GetClearedVoxels();
     impl.nearFrontVoxels += impl.integrator.GetNearFrontVoxels();
@@ -717,6 +791,29 @@ void Reconstruction::Integrate(const ar::CameraFrame& frame) {
     if (impl.integrationsInWindow >= Impl::kTimingWindow) {
         const double meanMillis =
                 static_cast<double>(impl.integrateNanosTotal) / impl.integrationsInWindow / 1e6;
+        // The cost model, on its own line, because it is the one that predicts.
+        //
+        // us per chunk touched is the figure to compare ACROSS scenes: it takes
+        // the scene's size out of the number and leaves the per-chunk cost of
+        // the integrator, which is what a code change moves and what a bigger
+        // room does not. Comparing raw milliseconds between two different scans
+        // is what made every earlier comparison here unreadable.
+        const double meanChunksTouched =
+                static_cast<double>(impl.chunksTouchedTotal) / impl.integrationsInWindow;
+        __android_log_print(
+                ANDROID_LOG_INFO, kLogTag,
+                "RECONPROBE integrate cost: %.1f chunks touched per frame (%.0f%% of them empty "
+                "and thrown away), frustum [%.2f, %.2f] m, %.0f us per chunk touched. Integration "
+                "walks every voxel of every chunk the frustum reaches, so this, not the map's "
+                "chunk count, is what the milliseconds are a function of.",
+                meanChunksTouched,
+                impl.chunksTouchedTotal > 0
+                        ? 100.0 * static_cast<double>(impl.chunksDiscardedTotal) /
+                                  static_cast<double>(impl.chunksTouchedTotal)
+                        : 0.0,
+                impl.lastFrustumNear, impl.lastFrustumFar,
+                meanChunksTouched > 0.0 ? meanMillis * 1000.0 / meanChunksTouched : 0.0);
+
         __android_log_print(ANDROID_LOG_INFO, kLogTag,
                             "RECONPROBE integrate %.1f ms mean over %u frames; %u chunks held, "
                             "%u awaiting remesh; last frame %u fused (%u of them hole fill) at "
@@ -818,6 +915,8 @@ void Reconstruction::Integrate(const ar::CameraFrame& frame) {
         }
 
         impl.integrateNanosTotal = 0;
+        impl.chunksTouchedTotal = 0;
+        impl.chunksDiscardedTotal = 0;
         impl.integrationsInWindow = 0;
         impl.carvedVoxels = 0;
         impl.clearedVoxels = 0;
@@ -1078,6 +1177,241 @@ void Reconstruction::MarkAllDirty() {
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                         "RECONPROBE re-reporting %zu chunk meshes after a device rebuild",
                         impl.changed.size());
+}
+
+namespace {
+
+/**
+ * Integer division that rounds toward negative infinity, which C++'s does not.
+ *
+ * Chunk coordinates go negative the moment the user walks behind where ARCore
+ * put the origin, and -1 / 16 is 0 in C++ while the chunk containing voxel -1 is
+ * chunk -1. Truncating instead of flooring puts a band of voxels either side of
+ * every axis into the wrong chunk, which reads as collision that works in three
+ * octants and not in the fourth.
+ * */
+int FloorDiv(int value, int divisor) {
+    const int quotient = value / divisor;
+    const int remainder = value % divisor;
+    return (remainder != 0 && ((remainder < 0) != (divisor < 0))) ? quotient - 1 : quotient;
+}
+
+/**
+ * Reads the TSDF at arbitrary positions, with the one thing that makes the
+ * march cheap: a one-entry chunk cache.
+ *
+ * A chunk is 16 voxels on a side, so consecutive samples along a ray almost
+ * always land in the chunk the last one did, and the eight corners of a
+ * trilinear sample nearly always share one too. Without the cache a 5 m ray is
+ * ~1000 hash lookups; with it, ~10 plus a pointer compare each time. The cached
+ * ChunkPtr is a shared_ptr copy, so the chunk cannot be collected underneath it,
+ * though on the render thread nothing is collecting anyway.
+ * */
+class TsdfSampler {
+public:
+    TsdfSampler(const chisel::ChunkManager& chunks, float voxelMetres)
+            : chunks_(chunks), chunkSize_(chunks.GetChunkSize()), voxelMetres_(voxelMetres) {}
+
+    /**
+     * One voxel by its GLOBAL index. False when its chunk was never allocated,
+     * or when the voxel is in an allocated chunk but carries no weight, which is
+     * the state that means "nobody has looked here". Telling those two apart is
+     * not useful to a caller: both are absence of evidence.
+     *
+     * The chunk size comes from the ChunkManager rather than from Config, so the
+     * two cannot drift: a mismatch here would not fail, it would read a voxel
+     * one chunk over and report a surface that is not there.
+     * */
+    bool Voxel(int gx, int gy, int gz, float& sdf) {
+        const int cx = FloorDiv(gx, chunkSize_.x());
+        const int cy = FloorDiv(gy, chunkSize_.y());
+        const int cz = FloorDiv(gz, chunkSize_.z());
+        // Component by component rather than Eigen's operator!=, which is a
+        // coefficient-wise expression on some versions and a bool on others.
+        if (cached_ == nullptr || cx != cachedId_.x() || cy != cachedId_.y() ||
+            cz != cachedId_.z()) {
+            const chisel::ChunkID id(cx, cy, cz);
+            const auto found = chunks_.GetChunks().find(id);
+            if (found == chunks_.GetChunks().end()) {
+                // Deliberately not remembering the miss. An empty cache entry
+                // would have to be told apart from a filled one on every read,
+                // and a ray spends its misses walking through open air where
+                // consecutive chunks differ anyway.
+                cached_ = nullptr;
+                return false;
+            }
+            cachedId_ = id;
+            cached_ = found->second;
+        }
+        if (!cached_->HasVoxels()) {
+            return false;
+        }
+        const int lx = gx - cx * chunkSize_.x();
+        const int ly = gy - cy * chunkSize_.y();
+        const int lz = gz - cz * chunkSize_.z();
+        // FloorDiv makes these in range by construction. Checked anyway because
+        // the alternative to being wrong here is GetDistVoxel's vector::at
+        // throwing out of a raycast, which on Android is the process dying with
+        // no message worth reading.
+        if (!cached_->IsCoordValid(lx, ly, lz)) {
+            return false;
+        }
+        const chisel::DistVoxel& voxel = cached_->GetDistVoxel(lx, ly, lz);
+        if (voxel.GetWeight() <= 0.0f) {
+            return false;
+        }
+        sdf = voxel.GetSDF();
+        return true;
+    }
+
+    /**
+     * The field at a position, trilinearly, falling back to the nearest voxel
+     * when any of the eight corners is missing.
+     *
+     * The fallback is the whole reason the collidable surface reaches as far as
+     * the drawn one. Requiring all eight would make the outermost voxel layer of
+     * every observed region unhittable, and that layer is exactly where a user
+     * pointing at the edge of what the phone has scanned is aiming.
+     * */
+    bool Sample(const glm::vec3& position, float& sdf) {
+        // Voxel g has its centre at (g + 0.5) * resolution, so taking half a
+        // voxel off puts integer coordinates exactly on centres, which is what
+        // the interpolation below assumes.
+        const glm::vec3 centred = position / voxelMetres_ - 0.5f;
+        const glm::vec3 base = glm::floor(centred);
+        const glm::vec3 frac = centred - base;
+        const int bx = static_cast<int>(base.x);
+        const int by = static_cast<int>(base.y);
+        const int bz = static_cast<int>(base.z);
+
+        float corner[8];
+        for (int i = 0; i < 8; ++i) {
+            if (!Voxel(bx + (i & 1), by + ((i >> 1) & 1), bz + ((i >> 2) & 1), corner[i])) {
+                const glm::vec3 nearest = glm::floor(position / voxelMetres_);
+                return Voxel(static_cast<int>(nearest.x), static_cast<int>(nearest.y),
+                             static_cast<int>(nearest.z), sdf);
+            }
+        }
+
+        const float x00 = glm::mix(corner[0], corner[1], frac.x);
+        const float x10 = glm::mix(corner[2], corner[3], frac.x);
+        const float x01 = glm::mix(corner[4], corner[5], frac.x);
+        const float x11 = glm::mix(corner[6], corner[7], frac.x);
+        sdf = glm::mix(glm::mix(x00, x10, frac.y), glm::mix(x01, x11, frac.y), frac.z);
+        return true;
+    }
+
+    /**
+     * The surface normal at a point on it: the field's gradient, by central
+     * differences one voxel either side.
+     *
+     * Central differences rather than chisel's GetSDFAndGradient, which snaps to
+     * voxel centres before differencing and therefore returns the same normal
+     * everywhere inside a voxel. That is visible as an object placed on a smooth
+     * wall snapping between a handful of orientations as the tap moves.
+     * */
+    glm::vec3 Normal(const glm::vec3& position, const glm::vec3& rayDirection) {
+        const float h = voxelMetres_;
+        float xp, xm, yp, ym, zp, zm;
+        if (Sample(position + glm::vec3(h, 0.0f, 0.0f), xp) &&
+            Sample(position - glm::vec3(h, 0.0f, 0.0f), xm) &&
+            Sample(position + glm::vec3(0.0f, h, 0.0f), yp) &&
+            Sample(position - glm::vec3(0.0f, h, 0.0f), ym) &&
+            Sample(position + glm::vec3(0.0f, 0.0f, h), zp) &&
+            Sample(position - glm::vec3(0.0f, 0.0f, h), zm)) {
+            // No negation. The field is positive in the empty space in front of
+            // a surface and negative behind it, so it grows outwards and this
+            // gradient IS the outward normal.
+            const glm::vec3 gradient(xp - xm, yp - ym, zp - zm);
+            const float magnitude = glm::length(gradient);
+            if (magnitude > 1e-9f) {
+                return gradient / magnitude;
+            }
+        }
+        return -rayDirection;
+    }
+
+private:
+    const chisel::ChunkManager& chunks_;
+    Eigen::Vector3i chunkSize_;
+    float voxelMetres_;
+
+    chisel::ChunkID cachedId_{0, 0, 0};
+    chisel::ChunkPtr cached_;
+};
+
+} // namespace
+
+bool Reconstruction::RaycastSurface(const glm::vec3& origin, const glm::vec3& direction,
+                                    float maxDistance, SurfaceHit& hit) const {
+    const float lengthSquared = glm::dot(direction, direction);
+    if (maxDistance <= 0.0f || lengthSquared < 1e-12f) {
+        return false;
+    }
+    const glm::vec3 unit = direction / std::sqrt(lengthSquared);
+
+    const chisel::ChunkManager& chunks = impl_->chisel->GetChunkManager();
+    if (chunks.GetChunks().empty()) {
+        return false;
+    }
+
+    const float voxelMetres = impl_->config.voxelMetres;
+    TsdfSampler sampler(chunks, voxelMetres);
+
+    // One voxel per step, and the number that justifies it is the truncation
+    // distance rather than the voxel size. The band of non-zero field around a
+    // surface is +-tau (0.06 m by default, config.truncationConstant), so a step
+    // shorter than tau cannot pass through the band without landing in it. At
+    // 4 cm voxels that gives three samples inside the band, which is more than
+    // the two a sign change needs.
+    //
+    // If truncation is ever configured BELOW the voxel size this stops being
+    // true and thin surfaces start being missed. Stepping at
+    // min(voxelMetres, tau) would fix it and cost proportionally more samples;
+    // it is not done because nothing configures that today.
+    const float step = voxelMetres;
+
+    bool havePrevious = false;
+    float previousT = 0.0f;
+    float previousSdf = 0.0f;
+
+    for (int i = 0;; ++i) {
+        const float t = static_cast<float>(i) * step;
+        if (t > maxDistance) {
+            break;
+        }
+
+        float sdf = 0.0f;
+        if (!sampler.Sample(origin + unit * t, sdf)) {
+            // A gap in the data. Forgetting the previous sample is what stops a
+            // crossing from being interpolated over unobserved space; see the
+            // header.
+            havePrevious = false;
+            continue;
+        }
+
+        if (havePrevious && previousSdf >= 0.0f && sdf < 0.0f) {
+            // Linear interpolation of the zero crossing between the two samples.
+            // This is where the sub-voxel accuracy comes from: without it the
+            // answer would be quantised to the step.
+            const float span = previousSdf - sdf; // > 0 by the test above
+            const float crossing = span > 1e-9f ? previousSdf / span : 0.0f;
+            const float distance = previousT + (t - previousT) * crossing;
+
+            hit.distance = distance;
+            hit.point = origin + unit * distance;
+            hit.normal = sampler.Normal(hit.point, unit);
+            hit.chunk = ToChunkKey(chunks.GetIDAt(
+                    chisel::Vec3(hit.point.x, hit.point.y, hit.point.z)));
+            return true;
+        }
+
+        havePrevious = true;
+        previousT = t;
+        previousSdf = sdf;
+    }
+
+    return false;
 }
 
 uint32_t Reconstruction::chunkCount() const {

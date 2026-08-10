@@ -447,6 +447,41 @@ struct Config {
     uint8_t colorFullConfidenceWeight = 4;
 };
 
+/**
+ * Where a ray met the reconstructed surface. World space, metres.
+ *
+ * Kept here rather than in physics:: because this is what the TSDF can answer,
+ * and physics::RaycastHit is what the SCENE can answer. The second is built from
+ * the first, and the two would not stay identical for long: a scene hit carries
+ * the node that was struck, which is a concept this side of the wall does not
+ * have.
+ * */
+struct SurfaceHit {
+    glm::vec3 point{0.0f};
+
+    /**
+     * Unit, pointing OUT of the surface, into the space the sensor saw through.
+     *
+     * The TSDF's own gradient, which is that direction by construction: the
+     * field is positive in front of a surface and negative behind it (see
+     * ProjectionIntegrator, surfaceDist = depth - voxelDist), so it increases
+     * outwards.
+     *
+     * Falls back to the reverse of the ray when the gradient cannot be taken,
+     * which happens at the edge of what has been observed. That is not the true
+     * normal, it is a usable one: something placed on it faces the camera
+     * instead of facing nowhere. Anything that needs to know the difference
+     * should be told, and today nothing does.
+     * */
+    glm::vec3 normal{0.0f, 1.0f, 0.0f};
+
+    /** Along the ray, from its origin, in metres. */
+    float distance = 0.0f;
+
+    /** Which chunk the hit landed in. */
+    ChunkKey chunk;
+};
+
 class Reconstruction {
 public:
     static std::unique_ptr<Reconstruction> Create(const Config& config, std::string& error);
@@ -527,6 +562,56 @@ public:
      * This is how the renderer asks for all of it back.
      * */
     void MarkAllDirty();
+
+    /**
+     * The nearest surface a ray meets within `maxDistance`, or false.
+     *
+     * ## Why this is a march through the voxels and not a test against triangles
+     *
+     * The triangles are the DERIVED form. Marching cubes made them from this
+     * field, they live in GPU buffers nothing reads back, and testing against
+     * them would need a CPU copy of every chunk (a room is on the order of a
+     * million vertices) plus a BVH over it, rebuilt as chunks remesh. The field
+     * they came from is already here, already indexed by the chunk hash, and
+     * answering "where is the surface along this line" is what a signed distance
+     * function is FOR. A 5 m ray at 4 cm voxels is 125 samples.
+     *
+     * ## What it costs in accuracy
+     *
+     * The surface found here and the surface marching cubes emitted are the same
+     * zero crossing of the same field, but they are not bit for bit the same
+     * geometry: this interpolates the crossing along the ray, marching cubes
+     * interpolates it along voxel edges. Within observed data both sample the
+     * field trilinearly and the disagreement is well under a voxel. At the edge
+     * of observed data this falls back to the nearest voxel, where the error can
+     * reach half a voxel, 2 cm, which is inside the reconstruction's own noise
+     * and was not worth a stricter rule that would instead punch holes in the
+     * collidable surface.
+     *
+     * ## What it will not report
+     *
+     * A hit needs two consecutive samples, both in voxels that have actually
+     * been observed, going from positive (in front) to negative (behind). So:
+     *
+     *  - a ray through space nobody has looked at hits nothing, rather than
+     *    hitting an imagined surface at the edge of the data;
+     *  - an unobserved gap BREAKS the chain rather than being interpolated
+     *    across, so a surface with a hole in its coverage has a hole in its
+     *    collision too. Conservative on purpose: the alternative invents
+     *    geometry across a gap whose contents are unknown;
+     *  - a ray that starts already inside a surface only hits where it comes
+     *    back out and goes in again. Unity draws the same line with
+     *    queriesHitBackfaces off, which is its default.
+     *
+     * `direction` need not be normalised. `maxDistance` is in metres along the
+     * normalised direction.
+     *
+     * Render thread only, like everything else on this class. It reads the
+     * voxels Integrate writes, and it takes no lock because both run on that one
+     * thread, in that order, inside one frame.
+     * */
+    bool RaycastSurface(const glm::vec3& origin, const glm::vec3& direction, float maxDistance,
+                        SurfaceHit& hit) const;
 
     /** Chunks currently holding voxels, and chunks still waiting to be remeshed. */
     uint32_t chunkCount() const;

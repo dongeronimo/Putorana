@@ -120,7 +120,18 @@ public:
      * */
     bool RecreateSwapchainIfNeeded();
 
-    /** Valid only after RecreateSwapchainIfNeeded() has returned true. */
+    /**
+     * Whether swapchain() may be called at all.
+     *
+     * HasSurface() is NOT that question and never was: the device is built in
+     * OnSurfaceCreated while the first swapchain only appears on the first frame
+     * that runs, so there is a window in which one is true and the other is not.
+     * Inside the frame loop this is always true, which is why nothing needed it
+     * until something outside the frame loop wanted the viewport.
+     * */
+    bool HasSwapchain() const { return swapchain_ != nullptr; }
+
+    /** Valid only after RecreateSwapchainIfNeeded() has returned true, i.e. while HasSwapchain(). */
     const Swapchain& swapchain() const { return *swapchain_; }
 
     /**

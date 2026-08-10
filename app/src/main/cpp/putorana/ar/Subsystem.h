@@ -356,6 +356,41 @@ struct CameraFrame {
     bool tracking = false;
 
     /**
+     * The reconstruction's origin, in ARCore world space, re-read every frame.
+     *
+     * This is the pose of a single local ArAnchor created once, the first time
+     * tracking is good. Anything meant to stay put across a resume is stored
+     * relative to THIS rather than to ARCore's session origin, because ARCore
+     * repositions its own world frame when it improves its understanding of the
+     * scene and an anchor's pose is the only thing it carries along with that
+     * correction. A raw world coordinate is silently left behind.
+     *
+     * Rotation is identity by construction, not the first camera's: ARCore's
+     * world frame is gravity aligned and the voxel grid is axis aligned, so
+     * inheriting however the phone happened to be held at that instant would
+     * tilt the grid against gravity. Only the position is taken.
+     *
+     * Meaningless while `anchorTracking` is false.
+     * */
+    CameraPose anchorPose;
+
+    /**
+     * Whether `anchorPose` can be believed this frame.
+     *
+     * NOT the same question as `tracking`, and the difference is the whole
+     * reason this field exists. `tracking` answers "does ARCore know where the
+     * device is", which becomes true within a frame or two of a resume. This
+     * answers "has ARCore reconciled where it is now with where it was before",
+     * which is what relocalisation does and takes longer. Integrating in the gap
+     * between the two writes geometry into the scene at an offset, and that
+     * geometry stays there once the poses snap back.
+     *
+     * False also before the anchor has been created at all, and if ARCore ever
+     * reports the anchor as stopped.
+     * */
+    bool anchorTracking = false;
+
+    /**
      * The view-to-image mapping, as an affine basis: the images of the three
      * points (0,0), (1,0) and (0,1) of VIEW-normalised space, laid out
      * origin.u, origin.v, uAxis.u, uAxis.v, vAxis.u, vAxis.v.
@@ -507,6 +542,15 @@ private:
     /** The depth map. Best effort: leaves it null whenever there is none. */
     void ReadDepthImage();
 
+    /**
+     * Creates the anchor on the first good frame, and re-reads its pose after.
+     * Caller holds the mutex.
+     *
+     * After ReadCamera, because the anchor is placed at the camera's position
+     * and that has to be this frame's.
+     * */
+    void UpdateAnchor();
+
     mutable std::mutex mutex_;
 
     // Opaque on purpose: declaring these as ArSession* would drag
@@ -524,6 +568,20 @@ private:
     void* pose_ = nullptr;
     /** Likewise, and reused for both the image and the depth reads. */
     void* intrinsics_ = nullptr;
+    /**
+     * The one local ArAnchor everything persistent is expressed against.
+     *
+     * Created once and kept for the session's whole life, INCLUDING across a
+     * pause: Subsystem::Pause only pauses the session, and anchors die with the
+     * session rather than with the pause. Re-creating one on every resume would
+     * defeat the point, since a fresh anchor is placed in whatever frame ARCore
+     * currently believes in.
+     *
+     * Detached and released in the destructor, alongside the session.
+     * */
+    void* anchor_ = nullptr;
+    /** So the anchor rotation probe fires on a change, not sixty times a second. */
+    float lastAnchorIdentityDot_ = -1.0f;
 
     float nearPlane_ = 0.1f;
     float farPlane_ = 1000.0f;

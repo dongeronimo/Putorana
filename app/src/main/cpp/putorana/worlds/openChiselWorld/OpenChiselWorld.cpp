@@ -1,9 +1,13 @@
 #include "OpenChiselWorld.h"
 
+#include "behavours/SpawnOnTapBehaviour.h"
 #include "graphics/ChunkMaterial.h"
 #include "graphics/Device.h"
+#include "graphics/FlatColorMaterial.h"
 #include "graphics/FrameRing.h"
+#include "graphics/GltfLoader.h"
 #include "graphics/Swapchain.h"
+#include "physics/Collider.h"
 
 #include <algorithm>
 
@@ -192,8 +196,33 @@ bool OpenChiselWorld::CreateWorld(std::string& error) {
         subsystem->SetClipPlanes(camera->nearPlane, camera->farPlane);
         arCamera = camera.get();
         eye->camera = std::move(camera);
+
+        // Anchor space to world space, in one node. Its transform is set every
+        // frame from the anchor's pose; everything reconstructed hangs off it.
+        // See the comment on `reconstructionRoot`.
+        reconstructionRoot = root().AddChild(Node::Create("ReconstructionRoot"));
+
+        // The room, as something a ray can hit. One node for the whole
+        // reconstruction; see the comment on `worldCollider` for why not one per
+        // chunk. It draws nothing, and it is a pure handle: what the query
+        // actually reaches through it is recon::reconstruction_holder, which is
+        // what makes it survive the world being rebuilt around it.
+        //
+        // A child of reconstructionRoot rather than of the world root, and that
+        // is load-bearing now: the TSDF answers in anchor space, so the ray has
+        // to be taken into this node's local space before the march and the hit
+        // brought back out. Parenting is what makes that transform exist. See
+        // physics::HitCollider.
+        worldCollider = reconstructionRoot->AddChild(Node::Create("WorldSurface"));
+        worldCollider->collider = physics::Collider::Tsdf(
+                static_cast<physics::LayerMask>(physics::Layer::ReconstructedWorld));
+
+        if (!CreateTapSpawner(error)) {
+            return false;
+        }
+
         __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                            "OpenChiselWorld ready: AR camera, reconstruction on");
+                            "OpenChiselWorld ready: AR camera, reconstruction on, tap to spawn");
     } else {
         // No ARCore means no depth, so nothing will ever be reconstructed and
         // this scene stays empty: the camera feed is gone too, so the screen is
@@ -210,6 +239,55 @@ bool OpenChiselWorld::CreateWorld(std::string& error) {
                             "OpenChiselWorld ready: no ARCore, so nothing to reconstruct and "
                             "nothing to draw");
     }
+    return true;
+}
+
+bool OpenChiselWorld::CreateTapSpawner(std::string& error) {
+    // The cube is back, and not as the scaffolding the comment at the top of
+    // CreateWorld buried. That one was there to prove geometry arrived; this one
+    // is what a tap PUTS somewhere, and the thing under test is the ray, not the
+    // cube.
+    //
+    // Only the mesh is wanted from the file. LoadGltf hands its meshes to the
+    // world on the way through, so they outlive `loaded`; the node tree it also
+    // built is dropped when `loaded` goes out of scope, which is exactly what
+    // handing back DETACHED roots is for.
+    GltfLoadResult loaded;
+    if (!LoadGltf(*this, "unitary_cube.glb", loaded, error)) {
+        return false;
+    }
+    if (loaded.meshes.empty()) {
+        error = "OpenChiselWorld: 'unitary_cube.glb' produced no geometry";
+        return false;
+    }
+    markerMesh = loaded.meshes[0];
+
+    auto material = FlatColorMaterial::Create(device(), glm::vec4(0.95f, 0.55f, 0.15f, 1.0f),
+                                              error);
+    if (material == nullptr) {
+        return false;
+    }
+    // Orange, which is the one colour neither the reconstruction's blue fallback
+    // nor a typical camera feed is likely to be. A marker that blends in cannot
+    // tell you whether it landed where you pointed.
+    markerMaterial = AddMaterial("FlatOrange", std::move(material));
+    if (markerMaterial == nullptr) {
+        error = "OpenChiselWorld: material name already taken";
+        return false;
+    }
+
+    // On the camera's node, which is arbitrary: the behaviour reads the world
+    // and adds to its ROOT, so it is about the scene rather than about any one
+    // node. See the class comment.
+    auto spawner = std::make_unique<behaviours::SpawnOnTapBehaviour>(
+            cameraNode, *this, *markerMesh, markerMaterial);
+    // The reconstruction only. Tapping a cube already standing there does
+    // nothing rather than stacking a second one on it, which is the first thing
+    // the layer mask buys and the reason it exists before there is a long list
+    // of layers to choose from.
+    spawner->layers = static_cast<physics::LayerMask>(physics::Layer::ReconstructedWorld);
+    cameraNode->behaviours.push_back(spawner.get());
+    behaviours.push_back(std::move(spawner));
     return true;
 }
 
@@ -247,6 +325,34 @@ void OpenChiselWorld::UpdateReconstruction(const ar::CameraFrame& frame) {
         return;
     }
 
+    // The gate that fixes the resume bug, and it is deliberately NOT
+    // frame.tracking.
+    //
+    // tracking goes true within a frame or two of a resume, while ARCore is
+    // still reconciling where it is now with where it was before. Integrating in
+    // that window writes the room in at an offset, and when the poses snap back
+    // on relocalisation the offset copy stays: geometry in the wrong place,
+    // then in the right place, with a ghost left behind. anchorTracking is false
+    // for exactly that window. See ar::CameraFrame::anchorTracking.
+    //
+    // Placed before the anchor transform below rather than after, because a
+    // false here means anchorPose is meaningless, not merely stale.
+    if (!frame.anchorTracking) {
+        return;
+    }
+
+    // Anchor space to world space, for everything hanging below. One assignment,
+    // and the whole room follows ARCore's correction; see `reconstructionRoot`.
+    if (reconstructionRoot != nullptr) {
+        reconstructionRoot->position = glm::vec3(frame.anchorPose.translation[0],
+                                                 frame.anchorPose.translation[1],
+                                                 frame.anchorPose.translation[2]);
+        // glm's quat constructor takes w FIRST; ARCore's raw array has it LAST.
+        reconstructionRoot->SetRotation(glm::quat(
+                frame.anchorPose.rotation[3], frame.anchorPose.rotation[0],
+                frame.anchorPose.rotation[1], frame.anchorPose.rotation[2]));
+    }
+
     // The whole frame, not its pieces. Depth, colour and pose have to come from
     // one frame or the colour lands on geometry the phone has already moved away
     // from, and Reconstruction is where the choice of sensor pose over display
@@ -275,7 +381,10 @@ void OpenChiselWorld::UpdateReconstruction(const ar::CameraFrame& frame) {
         ChunkNode& entry = chunkNodes[key];
 
         if (entry.node == nullptr) {
-            Node* node = root().AddChild(Node::Create("chunk"));
+            // Under reconstructionRoot, not the world root: update.origin is in
+            // anchor space, like everything else the reconstruction reports, and
+            // the parent is what carries it back to world space.
+            Node* node = reconstructionRoot->AddChild(Node::Create("chunk"));
             node->position = update.origin;
             node->spaceChunk = key;
             entry.node = node;

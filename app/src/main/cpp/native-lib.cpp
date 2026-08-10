@@ -7,6 +7,7 @@
 #include "native_self_test.h"
 #include "putorana/Assets.h"
 #include "putorana/ar/Subsystem.h"
+#include "putorana/input/Tap.h"
 #include "putorana/graphics/Device.h"
 #include "putorana/graphics/Frame.h"
 #include "putorana/graphics/Instance.h"
@@ -110,6 +111,10 @@ Java_dev_dongeronimo_arreconstructor_NativeRenderer_surfaceDestroyed(
         jobject /* this */) {
     putorana::graphics::device_holder::Get().OnSurfaceDestroyed();
     putorana::graphics::ResetFrameStats();
+    // Anything queued belonged to the world that is going away. Answering it on
+    // the way back would cast a ray from wherever the phone is by then into a
+    // scene that was rebuilt in between.
+    putorana::input::Clear();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -118,6 +123,19 @@ Java_dev_dongeronimo_arreconstructor_NativeRenderer_drawFrame(
         jobject /* this */,
         jlong frameTimeNanos) {
     putorana::graphics::DrawFrame(frameTimeNanos);
+}
+
+// A tap, already normalised against the view that produced it. Only records it,
+// for the same reason setWorld does: this runs on the render thread but BETWEEN
+// frames, where the world matrices are the previous frame's and there may be no
+// world at all. The next frame's late update is what answers it. See input/Tap.h.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeRenderer_tap(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jfloat x,
+        jfloat y) {
+    putorana::input::Push(putorana::input::Tap{glm::vec2(x, y)});
 }
 
 // Switches the scene. Only records the request: the world is torn down and the

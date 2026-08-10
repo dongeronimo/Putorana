@@ -123,6 +123,9 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         putorana/ar/Subsystem.cpp
         putorana/behavours/BaseBehaviour.cpp
         putorana/behavours/RotationBehaviour.cpp
+        putorana/behavours/SpawnOnTapBehaviour.cpp
+        putorana/input/Tap.cpp
+        putorana/physics/Raycast.cpp
         putorana/graphics/Allocator.cpp
         putorana/graphics/Buffer.cpp
         putorana/graphics/ArCamera.cpp
