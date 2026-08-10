@@ -175,14 +175,35 @@ namespace chisel
                             const float rayEnd = depth + truncation + chunkExtent;
                             const float rayStart = std::max(static_cast<float>(minimum), stepMetres);
 
+                            // Where the band begins. Inside it a chunk may be
+                            // CREATED, because that is where new surface appears.
+                            // Outside it, nearer the camera, the only thing that
+                            // can happen is carving, and carving an unallocated
+                            // chunk has nothing to remove: creating one there
+                            // costs an allocation and 4096 projections to
+                            // discover it is still empty, which was the whole
+                            // remaining waste after the ray walk landed.
+                            const float bandBegins = depth - truncation - chunkExtent;
+
                             for (float t = rayStart; t <= rayEnd; t += stepMetres)
                             {
                                 const Vec3 pointInCamera = direction * t;
                                 const Vec3 point = extrinsic * pointInCamera;
                                 const ChunkID id = chunkManager.GetIDAt(point);
-                                if (candidateChunks.insert(id).second)
+                                const bool mayAllocate = t >= bandBegins;
+
+                                const auto inserted = candidateChunks.insert({id, mayAllocate});
+                                if (inserted.second)
                                 {
                                     chunksIntersecting.push_back(id);
+                                }
+                                else if (mayAllocate)
+                                {
+                                    // A chunk reached by two rays, one of which
+                                    // has its surface here. Permission is the
+                                    // union: any ray that wants to build in it
+                                    // is enough.
+                                    inserted.first->second = true;
                                 }
                             }
                         }
@@ -213,6 +234,20 @@ namespace chisel
                         mutex.lock();
                         if (!chunkManager.HasChunk(chunkID))
                         {
+                           // LOCAL MODIFICATION: only the band may build.
+                           //
+                           // A chunk that does not exist and was reached only by
+                           // the carving stretch of some ray has nothing in it to
+                           // carve. Creating it here would cost the allocation
+                           // plus a full 4096-voxel pass to establish that it is
+                           // still empty, followed by garbage collection. That
+                           // was the entire remainder of the waste the ray walk
+                           // did not already remove.
+                           if (!candidateChunks[chunkID])
+                           {
+                               mutex.unlock();
+                               continue;
+                           }
                            chunkNew = true;
                            chunkManager.CreateChunk(chunkID);
                         }
@@ -333,7 +368,10 @@ namespace chisel
             // LOCAL MODIFICATION: the ray walk's dedup set, a member purely so
             // its buckets survive between frames. Rebuilding it sixty times a
             // second is a few hundred allocations that buy nothing.
-            std::unordered_set<ChunkID, ChunkHasher> candidateChunks;
+            // The value is whether that chunk may be CREATED: true when some ray
+            // put its truncation band there, false when every ray that reached it
+            // was only passing through on its way to a surface further out.
+            std::unordered_map<ChunkID, bool, ChunkHasher> candidateChunks;
 
             // LOCAL MODIFICATION: see the getters above.
             size_t lastChunksTouched = 0;
