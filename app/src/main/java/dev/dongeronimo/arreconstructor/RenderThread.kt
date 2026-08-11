@@ -97,6 +97,17 @@ class RenderThread {
     }
 
     /**
+     * Forwards a tap, normalised against the view. Same Handler as [drawFrame],
+     * which is what lets the native queue behind this take no lock: the push and
+     * the frame that drains it are the same thread, serialised by this queue.
+     *
+     * See [NativeRenderer.tap].
+     */
+    fun tap(x: Float, y: Float) {
+        handler.post { NativeRenderer.tap(x, y) }
+    }
+
+    /**
      * Stops the loop, tears the native side down and joins the thread. Blocks,
      * because the caller is SurfaceHolder.Callback.surfaceDestroyed and Android
      * invalidates the Surface the moment that returns: anything still touching

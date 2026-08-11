@@ -11,6 +11,7 @@
 #include "graphics/Swapchain.h"
 #include "graphics/World.h"
 
+#include "behavours/BaseBehaviour.h"
 #include "recon/Reconstruction.h"
 
 #include <glm/glm.hpp>
@@ -65,6 +66,13 @@ private:
 
     /** Uploads whatever UpdateReconstruction marked. Render only: needs the slot. */
     void UploadDirtyChunks(uint32_t frameIndex);
+
+    /**
+     * The marker asset and the behaviour that puts it down. Only reached on the
+     * AR path: with no session there is no reconstruction to hit, so a tap would
+     * have nothing to spawn onto.
+     * */
+    bool CreateTapSpawner(std::string& error);
 
     std::unique_ptr<graphics::MeshPass> meshPass;
     /**
@@ -185,6 +193,60 @@ private:
      * */
     graphics::Node* cameraNode = nullptr;
     graphics::ArCamera* arCamera = nullptr;
+
+    // --- anchoring -----------------------------------------------------------
+
+    /**
+     * The node every piece of reconstructed geometry hangs from, carrying the
+     * anchor's pose.
+     *
+     * `recon::Reconstruction` works entirely in ANCHOR space, so chunk origins
+     * and raycast hits come out in that space. This node is the one place the
+     * anchor transform is applied on the way back to world space, and its
+     * children inherit it through Node::ComputeWorldMatrix.
+     *
+     * That is the whole point of having it rather than writing the transform
+     * into each chunk node: when ARCore corrects the anchor, the correction is
+     * one assignment here and the entire room follows, instead of every chunk
+     * node needing to be rewritten in step.
+     * */
+    graphics::Node* reconstructionRoot = nullptr;
+
+    // --- picking ------------------------------------------------------------
+
+    /**
+     * The node carrying the reconstruction's collider. ONE of them, and not one
+     * per chunk, which is the choice worth recording because the chunk nodes are
+     * right there and look like the obvious home for it.
+     *
+     * Three things are wrong with putting it on them. The chunk nodes are a
+     * cache that dies with the Device while the reconstruction does not, so
+     * collision would vanish on every return from background until the tree
+     * rebuilt. The TSDF march already walks chunks in order and already returns
+     * the nearest crossing, so a per-chunk broadphase would be the same
+     * traversal done twice. And a layer mask per chunk means nothing: chunk
+     * (3,0,1) is never going to be on a different layer from (3,0,2).
+     *
+     * Which chunk a ray hit is not lost by this: RaycastHit carries the
+     * ChunkKey.
+     * */
+    graphics::Node* worldCollider = nullptr;
+
+    /**
+     * The cube a tap puts down, and its material. Non-owning: both belong to the
+     * world, like every other asset.
+     * */
+    graphics::Mesh* markerMesh = nullptr;
+    graphics::Material* markerMaterial = nullptr;
+
+    /**
+     * A Node holds its behaviours as RAW pointers and owns none of them, so
+     * something has to. The same vector HelloWorld keeps, for the same reason,
+     * and the duplication is a sign this belongs on World rather than on each
+     * concrete world. Left alone here because moving it is a change to every
+     * world and this is not that change.
+     * */
+    std::vector<std::unique_ptr<putorana::behaviours::BaseBehaviour>> behaviours;
 };
 
 } // namespace putorana::worlds::openChisel

@@ -5,6 +5,7 @@
 #include "Light.h"
 #include "Renderable.h"
 #include "SpaceChunk.h"
+#include "physics/Collider.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -135,6 +136,20 @@ public:
      * worked to produce.
      * */
     std::optional<SpaceChunk> spaceChunk;
+
+    /**2 that ties them together cannot express an invisible wall or
+     * a decoration you walk through.
+     *
+     * optional and inline for the same reason as the two above: a small,
+     * concrete, final value type with nothing to allocate.
+     *
+     * This header including physics/ rather than the reverse is deliberate and
+     * it is the direction that stays acyclic: a Collider is plain data that
+     * knows nothing about nodes, while the queries over them need the whole
+     * tree.
+     * */
+    std::optional<putorana::physics::Collider> collider;
+
     /**
      * A node can have zero to many behaviours. They'll be run by the World. The behaviour uses it's
      * owning node as it's link to the rest of the universe, like the world.
