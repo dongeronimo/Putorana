@@ -17,19 +17,18 @@ namespace putorana::worlds {
  * Explicit numbers rather than the Kotlin enum's ordinal, so reordering the menu
  * cannot silently switch to the wrong scene — which is the failure the WorldId
  * comment was already worrying about.
+ *
+ * Contiguous, and kept that way. 1 was Behaviours, a world that was never
+ * written, and OpenChisel was 2; retiring the first closed the gap behind it.
+ * The price of closing a gap is that both enums have to be renumbered in the
+ * same commit, and the reason it is affordable here is that doing only one side
+ * produces a value neither enum knows: Request rejects it and says so, rather
+ * than the wrong scene appearing. That stops being true the moment a renumber
+ * SWAPS two values instead of shifting them.
  * */
 enum class WorldKind : int32_t {
     Hello = 0,
-
-    /**
-     * Not written yet. Requesting it is refused rather than obeyed: tearing the
-     * current scene down for a world that cannot be built would trade a working
-     * picture for the placeholder clear, and the menu entry exists to reserve
-     * the slot, not to blank the screen.
-     * */
-    Behaviours = 1,
-
-    OpenChisel = 2,
+    OpenChisel = 1,
 };
 
 /**

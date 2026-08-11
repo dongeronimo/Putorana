@@ -24,6 +24,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var worldMenu: WorldMenu
 
+    /** The current world's own overlay. Swapped when the world changes. */
+    private lateinit var worldUi: WorldUiHost
+
     /**
      * Back closes the menu rather than leaving the app, but only while the menu
      * is open, hence the arming from WorldMenu's open callback. Disabled by
@@ -70,7 +73,8 @@ class MainActivity : AppCompatActivity() {
 
         goFullscreen()
 
-        setUpWorldMenu()
+        setUpWorldMenu(savedInstanceState)
+        setUpWorldUi()
         applyOverlayInsets()
 
         // The instance was already created by JNI_OnLoad, when the companion
@@ -95,10 +99,12 @@ class MainActivity : AppCompatActivity() {
      * to on. What comes back is nothing: the switch is fire and forget, and
      * whether it worked is a question for logcat, not for the UI.
      *
-     * The menu opens with the first entry ticked and the renderer starts on the
-     * matching world, so nothing has to be sent to make the initial state true.
+     * On a FIRST launch the menu opens with the first entry ticked and the
+     * renderer starts on the matching world, so nothing has to be sent to make
+     * the initial state true. On a relaunch [restoreSelectedWorld] has work to
+     * do.
      */
-    private fun setUpWorldMenu() {
+    private fun setUpWorldMenu(savedInstanceState: Bundle?) {
         worldMenu = WorldMenu(
             button = binding.menuButton,
             scrim = binding.menuScrim,
@@ -107,8 +113,86 @@ class MainActivity : AppCompatActivity() {
         ) { world ->
             Log.i(TAG, "world selected: $world")
             binding.vulkanSurface.setWorld(world)
+            // Immediately, and not when the renderer confirms the switch: there
+            // is no confirmation to wait for. setWorld records a request that the
+            // next frame acts on, and the rule the overlay follows is simply that
+            // it matches the ticked entry.
+            worldUi.show(world)
         }
         onBackPressedDispatcher.addCallback(this, closeMenuOnBack)
+        restoreSelectedWorld(savedInstanceState)
+    }
+
+    /**
+     * Puts the tick back where the destroyed activity left it, and tells the
+     * renderer. That second half is what makes the restore true rather than
+     * decorative, and it is needed because the two ways this activity comes back
+     * leave the native side in DIFFERENT states:
+     *
+     *  - recreated with the process alive (a rotation on a large screen, where
+     *    API 36 ignores the portrait lock): ```WorldRegistry```'s ```g_requested```
+     *    is a process-scoped global, so it survived, and re-sending it is a log
+     *    line and nothing else. The world is rebuilt regardless, because the
+     *    surface cycled and the Device went with it.
+     *  - restored after the process was killed: the Bundle survived and the
+     *    global did not. Native is back on HelloWorld and only this call moves
+     *    it.
+     *
+     * Without the send, the second case ticks OpenChisel, puts OpenChisel's
+     * overlay up, and renders the spinning cube.
+     *
+     * The send lands before there is a surface, so it goes through
+     * [VulkanSurfaceView]'s pendingWorld and is replayed when there is one.
+     *
+     * Looked up by name rather than [WorldId.valueOf] because a Bundle can
+     * outlive the build that wrote it, which is not hypothetical: a Bundle
+     * written before Behaviours was retired still names it. An entry that has
+     * since been renamed or removed should start on the default, not throw.
+     */
+    private fun restoreSelectedWorld(savedInstanceState: Bundle?) {
+        val saved = savedInstanceState?.getString(KEY_SELECTED_WORLD) ?: return
+        val world = WorldId.entries.firstOrNull { it.name == saved }
+        if (world == null) {
+            Log.w(TAG, "saved world \"$saved\" is no WorldId; starting on ${worldMenu.selected}")
+            return
+        }
+        Log.i(TAG, "world restored: $world")
+        worldMenu.selected = world
+        binding.vulkanSurface.setWorld(world)
+    }
+
+    /**
+     * The world is the only thing here worth remembering. Everything else the
+     * activity holds is either rebuilt from the native side (the report, the
+     * timings) or has no state at all.
+     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_SELECTED_WORLD, worldMenu.selected.name)
+    }
+
+    /**
+     * Puts the starting world's overlay up and gives every overlay the one way
+     * it has of talking back.
+     *
+     * After [setUpWorldMenu], because the menu is what decides which world is
+     * current, and it decides by ticking the first entry.
+     *
+     * The activity implements [WorldActions] anonymously rather than the
+     * overlays reaching for the surface view themselves: everything the renderer
+     * exposes has to be called on the render thread, and the hop is
+     * [VulkanSurfaceView]'s.
+     */
+    private fun setUpWorldUi() {
+        worldUi = WorldUiHost(binding.worldUi, object : WorldActions {
+            override fun rebuildWorld() {
+                // The world already showing. Asking the renderer for it again is
+                // what rebuilds it, which is the documented behaviour of
+                // setWorld and not a trick.
+                binding.vulkanSurface.setWorld(worldMenu.selected)
+            }
+        })
+        worldUi.show(worldMenu.selected)
     }
 
     /**
@@ -147,6 +231,27 @@ class MainActivity : AppCompatActivity() {
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             view.updatePadding(left = safe.left, right = safe.right)
+            insets
+        }
+
+        // All four sides, and here rather than in each world's layout: the slot
+        // is a safe area, so a world puts its controls at the bottom of it
+        // without having to know that the bottom of the screen is where the
+        // gesture bar is. The alternative is every new world layout being one
+        // forgotten listener away from a button under the navigation gesture.
+        //
+        // The margin is included so a world's own layout needs no margin of its
+        // own; the panel backgrounds go right to the edge of the slot.
+        ViewCompat.setOnApplyWindowInsetsListener(binding.worldUi) { view, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.updatePadding(
+                left = margin + safe.left,
+                top = margin + safe.top,
+                right = margin + safe.right,
+                bottom = margin + safe.bottom,
+            )
             insets
         }
     }
@@ -275,6 +380,9 @@ class MainActivity : AppCompatActivity() {
 
         /** Four times a second: faster than the smoothing settles, slower than an eye reads. */
         private const val TIMINGS_INTERVAL_MS = 250L
+
+        /** Holds [WorldId.name] across an activity death. See restoreSelectedWorld. */
+        private const val KEY_SELECTED_WORLD = "selected_world"
 
         // Used to load the 'arreconstructor' library on application startup.
         init {

@@ -46,8 +46,6 @@ const char* Name(WorldKind kind) {
     switch (kind) {
         case WorldKind::Hello:
             return "HelloWorld";
-        case WorldKind::Behaviours:
-            return "Behaviours";
         case WorldKind::OpenChisel:
             return "OpenChisel";
     }
@@ -59,8 +57,11 @@ const char* Name(WorldKind kind) {
  * frame loop, the Device, the JNI layer) only knows the World interface, so
  * adding a world is an entry in WorldKind, a case here, and nothing else.
  *
- * Null means "no such world", which is a normal answer and not an error: see
- * WorldKind::Behaviours.
+ * Every kind maps to a world now that the Behaviours placeholder is gone, so the
+ * null below is only what an int cast outside the enum would produce, and
+ * Request already rejects those. It stays because the switch is over a value
+ * that arrived from Kotlin, and a missing return here would be UB rather than a
+ * warning.
  *
  * Construction only. It allocates nothing on the GPU (see World.h on the
  * two-phase build) so calling it costs nothing when the answer is thrown away.
@@ -71,9 +72,6 @@ std::unique_ptr<graphics::World> Make(WorldKind kind, graphics::Device& device) 
             return std::make_unique<hello::HelloWorld>(device);
         case WorldKind::OpenChisel:
             return std::make_unique<openChisel::OpenChiselWorld>(device);
-        case WorldKind::Behaviours:
-            // Reserved, not built. See WorldKind::Behaviours.
-            return nullptr;
     }
     return nullptr;
 }
@@ -84,7 +82,6 @@ void Request(int32_t nativeId) {
     const auto kind = static_cast<WorldKind>(nativeId);
     switch (kind) {
         case WorldKind::Hello:
-        case WorldKind::Behaviours:
         case WorldKind::OpenChisel:
             break;
         default:
@@ -109,8 +106,15 @@ void InstallIfNeeded(graphics::Device& device) {
 
     std::unique_ptr<graphics::World> world = Make(g_requested, device);
     if (world == nullptr) {
-        // Nothing has been torn down yet, which is the point of building before
-        // destroying: an unimplemented world costs the scene on screen nothing.
+        // Not reachable while every WorldKind maps to a world; see Make.
+        //
+        // The claim that used to be here, that an unimplemented world costs the
+        // scene on screen nothing, was only half true and is worth writing down
+        // for whoever reserves the next kind. Nothing has been torn down at this
+        // point, so it is true while there IS a scene. It is false on the first
+        // frame after a surface cycle: the Device took the old world with it, so
+        // returning here leaves the app on the clear colour with no way back
+        // except picking something else.
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
                             "no native world for %s; keeping the current scene", Name(g_requested));
         return;

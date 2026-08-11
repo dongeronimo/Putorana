@@ -35,14 +35,15 @@ class VulkanSurfaceView @JvmOverloads constructor(
      * A world picked while there was no render thread to tell, replayed when one
      * appears. Null the rest of the time.
      *
-     * Nearly unreachable (the menu sits on top of this view, and there is no
-     * surface only while the activity is on its way out) but a request that is
-     * silently dropped looks exactly like a switch that does not work, and this
-     * is cheaper than ruling that out later.
+     * This is the path a RELAUNCH takes, and the reason it is no longer the
+     * defensive branch it started as: MainActivity restores the ticked world in
+     * onCreate, long before this view is attached and a surface exists, so the
+     * request has nowhere to go when it is made.
      *
-     * Nothing is stashed once the thread exists: the renderer remembers which
-     * world it was asked for across surface loss, so coming back from background
-     * needs no replay at all.
+     * Nothing is stashed once the thread exists. Coming back from BACKGROUND
+     * needs no replay either: the renderer's requested world is a process-scoped
+     * global that outlives the Device. It does not outlive the PROCESS, which is
+     * the case the restore exists for.
      */
     private var pendingWorld: WorldId? = null
 

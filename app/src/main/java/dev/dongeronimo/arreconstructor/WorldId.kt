@@ -15,15 +15,29 @@ import androidx.annotation.StringRes
  * it before anything is picked, and the native side defaults to the matching
  * WorldKind. Both have to agree, and they do because both say HelloWorld.
  *
+ * Only worlds that EXIST belong here. There used to be an entry for a world that
+ * was not written yet, which the renderer knew about and refused: picking it
+ * moved the tick and left the scene alone, so on the device it was
+ * indistinguishable from a world switch that had broken. It is gone from here
+ * and from WorldKind, and the numbering was closed up behind it.
+ *
  * @param nativeId what identifies this world to the renderer. Must match
- *   putorana::worlds::WorldKind in WorldRegistry.h. Spelled out rather than
- *   taken from [ordinal] so that reordering the menu cannot silently switch to
- *   the wrong scene. [BEHAVIOURS] has an id the native side knows and refuses,
- *   because the world is not written yet: picking it moves the tick, logs, and
- *   leaves the current scene alone.
+ *   putorana::worlds::WorldKind in WorldRegistry.h, and the two are renumbered
+ *   in the same commit or not at all. Spelled out rather than taken from
+ *   [ordinal] so that reordering the menu reassigns nothing: the order the rows
+ *   appear in and the number the renderer acts on are then independent.
+ * @param createUi builds this world's overlay; see [WorldUi]. Here rather than
+ *   in a `when` somewhere so that adding a world stays one entry in this file,
+ *   which is the same reason the menu rows are built from this enum. The cost is
+ *   that this enum now knows about Views, and it is worth paying: an exhaustive
+ *   `when` would only fail to COMPILE when a world was added, and the whole
+ *   point of this list is that there is nothing to remember.
  */
-enum class WorldId(@StringRes val label: Int, val nativeId: Int) {
-    HELLO_WORLD(R.string.world_hello_world, 0),
-    BEHAVIOURS(R.string.world_behaviours, 1),
-    OPEN_CHISEL(R.string.world_open_chisel, 2),
+enum class WorldId(
+    @StringRes val label: Int,
+    val nativeId: Int,
+    val createUi: () -> WorldUi,
+) {
+    HELLO_WORLD(R.string.world_hello_world, 0, ::HelloWorldUi),
+    OPEN_CHISEL(R.string.world_open_chisel, 1, ::OpenChiselUi),
 }

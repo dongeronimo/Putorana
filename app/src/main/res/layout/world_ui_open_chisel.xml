@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The reconstruction's control bar. Inflated into the world_ui slot in
+     activity_main.xml, which is already padded off the cutout and the gesture
+     area, so there is no inset handling here.
+
+     Full width along the bottom rather than wrap_content, because this bar is
+     going to fill up: save, load and clear of the TSDF, plus a readout of what
+     has been fused. Sizing it to today's single button would mean it jumped in
+     width the first time one was added.
+
+     clickable, which is doing real work here and is not decoration: the slot
+     itself lets taps through to the surface, and without this a tap on the bar
+     but not on a button would fall through and spawn a marker on the
+     reconstruction behind it. Captions do not need it, since there is nothing
+     under them worth protecting. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_gravity="bottom"
+    android:background="@drawable/bg_overlay_panel"
+    android:clickable="true"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="12dp"
+    android:paddingTop="6dp"
+    android:paddingEnd="12dp"
+    android:paddingBottom="6dp">
+
+    <!-- Says which world's bar this is, which is the point of the whole split:
+         switching worlds has to visibly change the controls. -->
+    <TextView
+        android:id="@+id/title"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:text="@string/recon_title"
+        android:textColor="#FFFFFFFF"
+        android:textSize="13sp" />
+
+    <!-- Rebuilds the world without touching the voxels. See
+         WorldActions.rebuildWorld for why that is a real control and not only a
+         debug button. -->
+    <Button
+        android:id="@+id/rebuild"
+        style="@style/OverlayButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/recon_rebuild" />
+
+</LinearLayout>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- HelloWorld's whole overlay. Inflated into the world_ui slot in
+     activity_main.xml; see HelloWorldUi for why there is nothing to press.
+
+     layout_gravity works because WorldUi inflates against the slot, so these are
+     the slot's FrameLayout.LayoutParams and not the generic ones. No insets
+     here: the slot is already padded off the cutout and the gesture area. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:layout_gravity="bottom|center_horizontal"
+    android:background="@drawable/bg_overlay_panel"
+    android:paddingStart="12dp"
+    android:paddingTop="8dp"
+    android:paddingEnd="12dp"
+    android:paddingBottom="8dp"
+    android:text="@string/hello_world_caption"
+    android:textColor="#FFFFFFFF"
+    android:textSize="13sp" />

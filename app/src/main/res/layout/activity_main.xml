@@ -21,6 +21,29 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
+    <!-- Where the current world's own overlay is inflated; see WorldUiHost.
+         Empty here, because what goes in depends on which world is showing, and
+         a layout cannot ask.
+
+         Declared FIRST among the overlays on purpose: everything below belongs
+         to the app rather than to a world (the report, the timings, the menu and
+         its scrim) and therefore has to stay above it. A world cannot cover the
+         control that switches away from it.
+
+         Full screen, and its padding is set at runtime to keep whatever a world
+         puts in it clear of the cutout and the gesture area. Not clickable and
+         with no background, so it swallows nothing: a tap that misses a world's
+         own controls falls straight through to the surface below and becomes a
+         raycast, which is the behaviour VulkanSurfaceView.onTouchEvent assumes. -->
+    <FrameLayout
+        android:id="@+id/world_ui"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
     <!-- Debug overlay: the VkInstance report from JNI_OnLoad. White with a
          black shadow so it stays readable over an empty (black) surface and
          over whatever ends up being rendered later. Sits under the menu button

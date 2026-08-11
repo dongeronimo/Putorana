@@ -5,6 +5,11 @@
 
     <!-- Names of the worlds themselves, so untranslatable. -->
     <string name="world_hello_world" translatable="false">HelloWorld</string>
-    <string name="world_behaviours" translatable="false">Behaviours</string>
     <string name="world_open_chisel" translatable="false">OpenChisel</string>
+
+    <!-- The per-world overlays. One block per world; see WorldUi. -->
+    <string name="hello_world_caption">Spinning cube over a plane. Nothing to drive here.</string>
+
+    <string name="recon_title">Reconstruction</string>
+    <string name="recon_rebuild">Rebuild</string>
 </resources>
