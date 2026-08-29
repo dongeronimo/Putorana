@@ -49,6 +49,23 @@ enum class WorldKind : int32_t {
 void Request(int32_t nativeId);
 
 /**
+ * Rebuilds whatever world is currently installed, without naming it.
+ *
+ * The same effect as re-requesting the current kind, and it exists so that a
+ * caller who has no opinion about worlds does not have to acquire one. The
+ * caller this was written for is the map load: replacing the voxels leaves the
+ * node tree holding the PREVIOUS map's chunk meshes, and a world rebuild is what
+ * drops them and re-derives the scene from the reconstruction (OpenChiselWorld's
+ * CreateWorld asks for everything back). Making that caller pass a WorldKind
+ * would mean the map store knowing which world it is being used from, which is
+ * exactly backwards.
+ *
+ * RENDER THREAD ONLY, like Request. Takes effect on the next frame that has a
+ * swapchain.
+ * */
+void Rebuild();
+
+/**
  * Builds the requested world if it is not the one already installed, and builds
  * the first one of all.
  *

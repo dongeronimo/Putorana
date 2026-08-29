@@ -98,6 +98,14 @@ void Request(int32_t nativeId) {
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "world requested: %s", Name(kind));
 }
 
+void Rebuild() {
+    // Only the latch. g_requested is already the answer, which is the whole
+    // point: this is Request without having to say what to.
+    g_attempted = false;
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "world rebuild requested: %s",
+                        Name(g_requested));
+}
+
 void InstallIfNeeded(graphics::Device& device) {
     if (g_attempted) {
         return;

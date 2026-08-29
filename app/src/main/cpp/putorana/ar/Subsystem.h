@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 /**
  * ARCore, and nothing else.
@@ -278,6 +279,102 @@ struct DepthImage {
     Intrinsics intrinsics;
 };
 
+/** What a detected plane is a plane OF. ARCore's own three cases. */
+enum class PlaneKind : int32_t {
+    /** Floors, table tops, the top of a cabinet. Normal points up. */
+    HorizontalUpward = 0,
+    /** Ceilings and the underside of things. Normal points down. */
+    HorizontalDownward = 1,
+    /** Walls, doors, cupboard fronts, a glass shower screen. */
+    Vertical = 2,
+};
+
+/**
+ * One plane ARCore has found, in ANCHOR SPACE.
+ *
+ * ## Why anchor space, and why converted every frame
+ *
+ * ARCore reports planes in its WORLD frame, and that frame is the one thing in
+ * this app that cannot be relied on: its origin and heading come from wherever
+ * the phone happened to be at session start, and ARCore repositions it whenever
+ * it improves its understanding of the scene. The TSDF escaped that by working
+ * relative to a single local anchor, and a plane that is going to be compared
+ * with voxels, stored in the same file and matched against a stored map has to
+ * live in exactly the same frame or none of those three operations means
+ * anything.
+ *
+ * Converted on every Update rather than captured once. ARCore grows planes,
+ * merges them, and re-poses them as it learns, and it corrects the anchor too;
+ * doing the conversion each frame keeps the two consistent by construction,
+ * where a snapshot would go stale in a way that looks like planes sliding off
+ * the walls.
+ *
+ * ## Why there is no ArAnchor per plane
+ *
+ * Attaching an anchor to a plane is the idiomatic ARCore move and it is wrong
+ * here. The whole reason this app has ONE anchor is that a correction to it
+ * moves the entire room together; per-plane anchors would let each plane drift
+ * against the voxels independently. That is the precise failure to avoid when
+ * the planes are what relocalisation is going to match on.
+ * */
+struct Plane {
+    PlaneKind kind = PlaneKind::HorizontalUpward;
+
+    /**
+     * Centre and orientation, anchor space. ARCore's convention: the plane's
+     * local +Y IS its normal, and its extent lies in the local XZ plane.
+     * */
+    CameraPose pose;
+
+    /** Full width and depth in metres along the plane's local X and Z. */
+    float extentX = 0.0f;
+    float extentZ = 0.0f;
+
+    /**
+     * The plane's BOUNDARY: x and z interleaved, {x0, z0, x1, z1, ...}, in the
+     * plane's own local frame with y implied zero. Convex, and ARCore's own
+     * approximation of the surface it found.
+     *
+     * ## Why this and not the extents above
+     *
+     * The extents are the bounding RECTANGLE, and a room is not made of
+     * rectangles. A floor plane grown around a bed and a chest of drawers has an
+     * L-shaped boundary and a bounding box that includes both pieces of
+     * furniture; drawing the box would put a slab through them and would report
+     * an area two or three times what ARCore actually believes. For deciding
+     * whether a detected plane is worth anything, and for any later match against
+     * a stored map, the polygon is the measurement and the extents are a summary
+     * of it.
+     *
+     * The extents stay because they are what the probes count area with, and
+     * because they are free.
+     *
+     * ## Winding is not documented, so do not rely on it
+     *
+     * ARCore says nothing about whether these run clockwise or counter-clockwise,
+     * and its own sample renderer sidesteps the question by disabling backface
+     * culling entirely. Anything building triangles from this owes itself a
+     * signed-area check rather than an assumption.
+     *
+     * ## Owned, unlike everything else a frame hands out
+     *
+     * A real vector with a real copy, not a borrowed pointer: ARCore fills a
+     * caller-provided buffer here rather than lending one of its own, so there is
+     * no ArImage-style lifetime to respect. It is still rebuilt every Update
+     * along with the rest of the plane.
+     * */
+    std::vector<float> polygon;
+
+    /**
+     * Identifies the plane from frame to frame, WITHIN one session only.
+     *
+     * ARCore's trackable pointer, which is stable while the plane lives. Useful
+     * for keeping a node or a colour attached to the same plane across frames,
+     * and meaningless the moment the session ends, so nothing may store it.
+     * */
+    uint64_t id = 0;
+};
+
 /**
  * Everything one Update produced. Valid until the next one.
  * */
@@ -389,6 +486,25 @@ struct CameraFrame {
      * reports the anchor as stopped.
      * */
     bool anchorTracking = false;
+
+    /**
+     * Every plane ARCore is currently tracking, in ANCHOR space. See [Plane].
+     *
+     * Rebuilt each Update rather than accumulated, because planes are not facts
+     * that arrive once: they grow, they merge, and a plane that has been
+     * subsumed by a larger one is dropped from this list without ceremony. What
+     * is here is what ARCore believes right now.
+     *
+     * Rebuilt IN PLACE, though, rather than cleared and refilled: each Plane owns
+     * a polygon vector now, and clearing would hand its buffer back to the
+     * allocator sixty times a second only to ask for the same size again.
+     *
+     * EMPTY while `anchorTracking` is false, and that is not a shortcut: the
+     * conversion into anchor space needs an anchor pose worth believing, and
+     * publishing planes measured against a meaningless one would put walls at
+     * arbitrary places for the first second after every resume.
+     * */
+    std::vector<Plane> planes;
 
     /**
      * The view-to-image mapping, as an affine basis: the images of the three
@@ -527,6 +643,54 @@ public:
      * */
     bool depthSupported() const { return depthSupported_; }
 
+    /**
+     * Turns the camera's torch on or off. False if it was refused, in which case
+     * nothing changed.
+     *
+     * ## Why this goes through ARCore and not CameraManager
+     *
+     * `CameraManager.setTorchMode` is the obvious door and it is shut:
+     * it throws CAMERA_IN_USE while another client holds the device, and ARCore
+     * holds it for the whole life of the session. ARCore's own config carries a
+     * flash mode for exactly this reason.
+     *
+     * ## What it costs
+     *
+     * A session reconfigure, which restarts the camera pipeline: a frame or two
+     * of nothing, then auto-exposure settling. Fine for a button, not something
+     * to drive from anything automatic.
+     *
+     * ## Why a torch is a reconstruction control and not a convenience
+     *
+     * ARCore's depth here is MOTION STEREO on one RGB camera: it matches image
+     * patches between frames, so it produces nothing where the picture has no
+     * texture to match. A dark room has no texture anywhere, which is not a
+     * gentle degradation but a depth map that is mostly zero. The torch puts
+     * texture back.
+     *
+     * It also changes what gets fused as COLOUR, and not in a flattering way: a
+     * torch is a point source at the camera, so surfaces get brighter as the
+     * phone approaches them and specular highlights travel across them. The TSDF
+     * averages that into something that is nobody's idea of the room's albedo.
+     * Which does not matter for geometry, and matters a great deal to anyone who
+     * later tries to relocalise on appearance.
+     *
+     * Safe from the UI thread: it takes the same lock every other entry point
+     * does.
+     * */
+    bool SetFlashEnabled(bool enabled);
+
+    /** Whether the torch is on right now. */
+    bool flashEnabled() const { return flashEnabled_; }
+
+    /**
+     * Whether this device has a torch at all, decided once at Create by writing
+     * the mode into a config and reading it back; there is no query to ask. A
+     * false here means SetFlashEnabled will refuse and the control for it should
+     * not be offered.
+     * */
+    bool flashSupported() const { return flashSupported_; }
+
 private:
     Subsystem() = default;
 
@@ -550,6 +714,16 @@ private:
      * and that has to be this frame's.
      * */
     void UpdateAnchor();
+
+    /**
+     * Reads ARCore's planes into `frame_.planes`, in anchor space. Caller holds
+     * the mutex.
+     *
+     * AFTER UpdateAnchor, and that is an ordering requirement rather than a
+     * preference: every plane is expressed relative to this frame's anchor pose,
+     * so the anchor has to have been read and believed first.
+     * */
+    void UpdatePlanes();
 
     mutable std::mutex mutex_;
 
@@ -580,8 +754,26 @@ private:
      * Detached and released in the destructor, alongside the session.
      * */
     void* anchor_ = nullptr;
+    /**
+     * The ArTrackableList the plane read fills. Allocated once and reused, the
+     * same reasoning as pose_: creating and destroying one per frame is litter
+     * on a path that runs sixty times a second.
+     * */
+    void* trackables_ = nullptr;
     /** So the anchor rotation probe fires on a change, not sixty times a second. */
     float lastAnchorIdentityDot_ = -1.0f;
+    /**
+     * What the plane probe last reported, so it can fire on a CHANGE rather than
+     * sixty times a second.
+     *
+     * Area and not only the count, and that distinction cost a measurement: a
+     * wall grows from a patch to a whole surface while the count sits still, so
+     * a probe watching the count is silent through exactly the scan it was added
+     * to observe.
+     * */
+    int32_t lastPlaneCount_ = -1;
+    float lastVerticalArea_ = -1.0f;
+    float lastHorizontalArea_ = -1.0f;
 
     float nearPlane_ = 0.1f;
     float farPlane_ = 1000.0f;
@@ -592,6 +784,12 @@ private:
 
     /** Answered by ArSession_isDepthModeSupported at Create, and fixed after. */
     bool depthSupported_ = false;
+
+    /** Probed at Create; see flashSupported(). Fixed after. */
+    bool flashSupported_ = false;
+
+    /** What the last accepted SetFlashEnabled asked for. Off at Create. */
+    bool flashEnabled_ = false;
 
     /** So a device that cannot produce CPU images says so once, not every frame. */
     bool warnedAboutImage_ = false;

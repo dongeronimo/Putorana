@@ -132,6 +132,40 @@ std::unique_ptr<Subsystem> Subsystem::Create(JNIEnv* env, jobject context, std::
     // whether that is true on this hardware, and a dense map is the one that
     // makes the first reconstruction visibly work or visibly not. Revisit with
     // measurements, not with taste.
+    // Planes, and VERTICAL ones specifically, which is why this is set rather
+    // than left alone: ARCore's default finds horizontal planes only, and the
+    // walls are the half that relocalisation needs. A floor fixes height and
+    // confirms both maps are level; two non-parallel walls fix the yaw and the
+    // horizontal translation outright, with no search at all.
+    //
+    // Unlike depth this needs no capability query. Plane finding is part of
+    // ARCore's core tracking on every supported device, so the configure below
+    // cannot fail over it.
+    //
+    // It costs. Plane finding runs continuously on the same frames the
+    // reconstruction is fed from, and it is the reason to be able to turn the
+    // reconstruction's own drawing off while looking at planes: the two compete
+    // for the same milliseconds and the same screen.
+    ArConfig_setPlaneFindingMode(session, config,
+                                 AR_PLANE_FINDING_MODE_HORIZONTAL_AND_VERTICAL);
+
+    // Whether this device has a torch, asked by WRITING and READING BACK.
+    //
+    // There is no ArSession_isFlashModeSupported to ask, and the header is
+    // explicit about why one is not needed: on a device with no flash hardware,
+    // ArConfig_setFlashMode "will do nothing". So the config object answers the
+    // question itself, on the object rather than on the session, which means
+    // nothing is configured and nothing can fail while finding out.
+    //
+    // Put back to OFF straight after: the app starts with the torch off, and a
+    // session that came up with the light on would be a surprise pointed at
+    // whoever is holding it.
+    ArConfig_setFlashMode(session, config, AR_FLASH_MODE_TORCH);
+    ArFlashMode flashProbe = AR_FLASH_MODE_OFF;
+    ArConfig_getFlashMode(session, config, &flashProbe);
+    subsystem->flashSupported_ = flashProbe == AR_FLASH_MODE_TORCH;
+    ArConfig_setFlashMode(session, config, AR_FLASH_MODE_OFF);
+
     int32_t depthSupported = 0;
     ArSession_isDepthModeSupported(session, AR_DEPTH_MODE_AUTOMATIC, &depthSupported);
     subsystem->depthSupported_ = depthSupported != 0;
@@ -167,7 +201,52 @@ std::unique_ptr<Subsystem> Subsystem::Create(JNIEnv* env, jobject context, std::
     // a bug somewhere further down.
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "RECONPROBE depth mode %s",
                         subsystem->depthSupported_ ? "SUPPORTED" : "UNSUPPORTED");
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "RECONPROBE camera flash %s",
+                        subsystem->flashSupported_ ? "SUPPORTED" : "UNSUPPORTED");
     return subsystem;
+}
+
+bool Subsystem::SetFlashEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (session_ == nullptr || !flashSupported_) {
+        return false;
+    }
+    if (enabled == flashEnabled_) {
+        return true;
+    }
+
+    ArSession* session = Session(session_);
+
+    ArConfig* config = nullptr;
+    ArConfig_create(session, &config);
+    if (config == nullptr) {
+        return false;
+    }
+    // The session's CURRENT config, not a fresh one. A default-constructed
+    // ArConfig would turn the depth mode, the plane finding and the texture
+    // update mode back to their defaults, which is to say it would silently stop
+    // the reconstruction the moment somebody pressed a torch button.
+    ArSession_getConfig(session, config);
+    ArConfig_setFlashMode(session, config, enabled ? AR_FLASH_MODE_TORCH : AR_FLASH_MODE_OFF);
+
+    // Reconfiguring a RUNNING session, which ARCore allows. It is not free: the
+    // camera pipeline restarts, so expect a frame or two of nothing and a
+    // moment of auto-exposure hunting after each press. That is the cost of the
+    // torch coming from the session rather than from CameraManager, and there is
+    // no cheaper door: CameraManager::setTorchMode refuses with CAMERA_IN_USE
+    // while ARCore holds the device.
+    const ArStatus status = ArSession_configure(session, config);
+    ArConfig_destroy(config);
+
+    if (status != AR_SUCCESS) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "flash %s refused: %s",
+                            enabled ? "on" : "off", StatusName(status));
+        return false;
+    }
+
+    flashEnabled_ = enabled;
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "flash %s", enabled ? "on" : "off");
+    return true;
 }
 
 Subsystem::~Subsystem() {
@@ -179,6 +258,11 @@ Subsystem::~Subsystem() {
     }
     if (pose_ != nullptr) {
         ArPose_destroy(Pose(pose_));
+    }
+    // Holds no trackables of its own by this point: UpdatePlanes releases every
+    // item it acquires within the loop that acquired it. This frees the list.
+    if (trackables_ != nullptr) {
+        ArTrackableList_destroy(static_cast<ArTrackableList*>(trackables_));
     }
     // Before the session, which owns it. Detach then release: detach stops
     // ARCore tracking it, release drops our reference, and the two are separate
@@ -280,6 +364,9 @@ void Subsystem::Update() {
     // perfectly good frame to take a projection matrix from.
     ReadCamera();
     UpdateAnchor();
+    // After the anchor, because every plane is expressed relative to it. See
+    // ar::Plane on why that conversion happens here and every frame.
+    UpdatePlanes();
     hasFrame_ = true;
     ReadCameraImage();
     // After ReadCamera, and that is an ordering requirement rather than a
@@ -365,6 +452,271 @@ void Subsystem::UpdateAnchor() {
                             "RECONPROBE anchor rotation (%.4f, %.4f, %.4f, %.4f) = %.1f deg off "
                             "identity; the voxel grid is aligned to THIS, not to gravity",
                             q[0], q[1], q[2], q[3], angleDegrees);
+    }
+}
+
+void Subsystem::UpdatePlanes() {
+    // No believable anchor means no frame to express a plane IN. Publishing them
+    // anyway would put walls at arbitrary places for the first second after every
+    // resume, which is exactly the window ar::CameraFrame::anchorTracking exists
+    // to mark.
+    if (!frame_.anchorTracking) {
+        frame_.planes.clear();
+        return;
+    }
+
+    ArSession* session = Session(session_);
+    if (trackables_ == nullptr) {
+        ArTrackableList* list = nullptr;
+        ArTrackableList_create(session, &list);
+        trackables_ = list;
+        if (trackables_ == nullptr) {
+            return;
+        }
+    }
+    auto* list = static_cast<ArTrackableList*>(trackables_);
+    ArSession_getAllTrackables(session, AR_TRACKABLE_PLANE, list);
+
+    int32_t count = 0;
+    ArTrackableList_getSize(session, list, &count);
+
+    // The anchor's inverse, computed ONCE for the whole list rather than per
+    // plane. Same maths as recon's RelativeTo, written out in plain floats here
+    // because this namespace has no glm and is not going to acquire one for
+    // seven multiplies.
+    //
+    //     q = conj(qa) * qp        t = conj(qa) * (tp - ta)
+    //
+    // The full quaternion inverse and not merely the translation difference: the
+    // anchor is CREATED with identity rotation, but ARCore's correction to it is
+    // free to include rotation, and that correction is precisely the event this
+    // conversion exists to absorb.
+    const float* qa = frame_.anchorPose.rotation;
+    const float* ta = frame_.anchorPose.translation;
+    const float ix = -qa[0];
+    const float iy = -qa[1];
+    const float iz = -qa[2];
+    const float iw = qa[3];
+
+    // v rotated by the quaternion (ix, iy, iz, iw), by the standard
+    // t = 2 * cross(q.xyz, v); v' = v + w * t + cross(q.xyz, t).
+    const auto rotateByInverse = [ix, iy, iz, iw](const float v[3], float out[3]) {
+        const float tx = 2.0f * (iy * v[2] - iz * v[1]);
+        const float ty = 2.0f * (iz * v[0] - ix * v[2]);
+        const float tz = 2.0f * (ix * v[1] - iy * v[0]);
+        out[0] = v[0] + iw * tx + (iy * tz - iz * ty);
+        out[1] = v[1] + iw * ty + (iz * tx - ix * tz);
+        out[2] = v[2] + iw * tz + (ix * ty - iy * tx);
+    };
+
+    // How many planes have been written into frame_.planes so far, which is also
+    // where the next one goes. The vector is TRUNCATED at the end rather than
+    // cleared at the start, so a plane that is still there next frame writes into
+    // the polygon buffer it already owns; see CameraFrame::planes.
+    size_t written = 0;
+
+    for (int32_t index = 0; index < count; ++index) {
+        ArTrackable* trackable = nullptr;
+        ArTrackableList_acquireItem(session, list, index, &trackable);
+        if (trackable == nullptr) {
+            continue;
+        }
+
+        ArTrackingState state = AR_TRACKING_STATE_STOPPED;
+        ArTrackable_getTrackingState(session, trackable, &state);
+        if (state != AR_TRACKING_STATE_TRACKING) {
+            ArTrackable_release(trackable);
+            continue;
+        }
+
+        auto* plane = ArAsPlane(trackable);
+
+        // Subsumed planes are skipped, and this is not an optimisation. ARCore
+        // merges planes as it realises two patches are one surface, and it keeps
+        // the old one alive and TRACKING while pointing it at its replacement.
+        // Taking both would count one wall twice, at two slightly different
+        // poses, which is the worst possible input to something that is going to
+        // match walls against walls.
+        ArPlane* subsumer = nullptr;
+        ArPlane_acquireSubsumedBy(session, plane, &subsumer);
+        if (subsumer != nullptr) {
+            ArTrackable_release(ArAsTrackable(subsumer));
+            ArTrackable_release(trackable);
+            continue;
+        }
+
+        ArPlaneType type = AR_PLANE_HORIZONTAL_UPWARD_FACING;
+        ArPlane_getType(session, plane, &type);
+
+        // The slot this plane goes in, grown by at most one per frame. `out` is
+        // whatever the last frame left there, so every field below is ASSIGNED
+        // rather than defaulted; the only one that is not is the polygon, and
+        // resize plus a full overwrite covers it.
+        if (written == frame_.planes.size()) {
+            frame_.planes.emplace_back();
+        }
+        Plane& out = frame_.planes[written];
+        ++written;
+
+        switch (type) {
+            case AR_PLANE_HORIZONTAL_DOWNWARD_FACING:
+                out.kind = PlaneKind::HorizontalDownward;
+                break;
+            case AR_PLANE_VERTICAL:
+                out.kind = PlaneKind::Vertical;
+                break;
+            case AR_PLANE_HORIZONTAL_UPWARD_FACING:
+            default:
+                out.kind = PlaneKind::HorizontalUpward;
+                break;
+        }
+
+        ArPlane_getCenterPose(session, plane, Pose(pose_));
+        CameraPose world;
+        ReadPoseInto(session, Pose(pose_), world);
+
+        // World to anchor. Rotation first, then the translation difference taken
+        // into the anchor's frame.
+        const float qw = world.rotation[3];
+        out.pose.rotation[0] = iw * world.rotation[0] + ix * qw +
+                               (iy * world.rotation[2] - iz * world.rotation[1]);
+        out.pose.rotation[1] = iw * world.rotation[1] + iy * qw +
+                               (iz * world.rotation[0] - ix * world.rotation[2]);
+        out.pose.rotation[2] = iw * world.rotation[2] + iz * qw +
+                               (ix * world.rotation[1] - iy * world.rotation[0]);
+        out.pose.rotation[3] = iw * qw - (ix * world.rotation[0] + iy * world.rotation[1] +
+                                          iz * world.rotation[2]);
+
+        const float offset[3] = {world.translation[0] - ta[0], world.translation[1] - ta[1],
+                                 world.translation[2] - ta[2]};
+        rotateByInverse(offset, out.pose.translation);
+
+        ArPlane_getExtentX(session, plane, &out.extentX);
+        ArPlane_getExtentZ(session, plane, &out.extentZ);
+        out.id = reinterpret_cast<uint64_t>(trackable);
+
+        // ELEMENTS, not vertices: ARCore's own wording, and the number is twice
+        // the vertex count because the pairs are interleaved. Getting that
+        // backwards reads half the boundary and closes it across the room.
+        int32_t polygonElements = 0;
+        ArPlane_getPolygonSize(session, plane, &polygonElements);
+        out.polygon.resize(static_cast<size_t>(std::max(0, polygonElements)));
+        if (!out.polygon.empty()) {
+            ArPlane_getPolygon(session, plane, out.polygon.data());
+        }
+
+        ArTrackable_release(trackable);
+    }
+
+    // Whatever the previous frame had beyond what this one wrote. Planes here
+    // are dropped for two reasons and both are permanent: subsumed into a
+    // larger one, or no longer tracking.
+    frame_.planes.resize(written);
+
+    // --- the probe, and the reason it does not key on the count ------------
+    //
+    // It used to fire only when the number of planes changed, and that made it
+    // blind to the one thing it exists to measure. ARCore GROWS a plane far more
+    // often than it adds one: a wall can go from a 0.9 m2 patch to the whole
+    // surface while the count sits at two, and the log would say nothing for the
+    // entire scan that mattered. Keying on AREA is what makes a wall being found
+    // visible, and the count rides along because it is free.
+    //
+    // The threshold is relative, so a floor that is already 20 m2 does not
+    // report every 5 cm of growth while a wall going from 0.5 to 1.0 m2 does.
+    int32_t horizontal = 0;
+    int32_t vertical = 0;
+    float verticalArea = 0.0f;
+    float horizontalArea = 0.0f;
+    float largestVertical = 0.0f;
+
+    // --- how many DIRECTIONS the walls run in, which is the real criterion ---
+    //
+    // Total vertical area says nothing about whether yaw can be fixed. Six
+    // planes all on one wall constrain the room to slide along that wall for
+    // ever; two planes on perpendicular walls pin it outright. So the walls are
+    // binned by the direction they FACE, weighted by area.
+    //
+    // Folded into [0, 180) because a wall and the wall opposite it are parallel:
+    // their normals differ by 180 degrees and they carry the same constraint. It
+    // is the ~90 degree pair that is worth having.
+    constexpr int32_t kDirectionBins = 18; // ten degrees each, over 180
+    float directions[kDirectionBins] = {};
+
+    for (const Plane& plane : frame_.planes) {
+        const float area = plane.extentX * plane.extentZ;
+        if (plane.kind != PlaneKind::Vertical) {
+            ++horizontal;
+            horizontalArea += area;
+            continue;
+        }
+        ++vertical;
+        verticalArea += area;
+        largestVertical = std::max(largestVertical, area);
+
+        // The plane's normal is its local +Y taken into anchor space, which is
+        // the second column of the pose's rotation matrix.
+        const float* q = plane.pose.rotation;
+        const float nx = 2.0f * (q[0] * q[1] - q[3] * q[2]);
+        const float nz = 2.0f * (q[3] * q[0] + q[1] * q[2]);
+
+        float degrees = std::atan2(nz, nx) * 180.0f / 3.14159265f;
+        degrees = std::fmod(degrees, 180.0f);
+        if (degrees < 0.0f) {
+            degrees += 180.0f;
+        }
+        auto bin = static_cast<int32_t>(degrees / 10.0f);
+        bin = std::min(bin, kDirectionBins - 1);
+        directions[bin] += area;
+    }
+
+    // The two strongest directions, greedily, with the winner's immediate
+    // neighbours suppressed so one wall spread over two bins cannot be mistaken
+    // for two walls.
+    int32_t first = 0;
+    for (int32_t bin = 1; bin < kDirectionBins; ++bin) {
+        if (directions[bin] > directions[first]) {
+            first = bin;
+        }
+    }
+    int32_t second = -1;
+    for (int32_t bin = 0; bin < kDirectionBins; ++bin) {
+        const int32_t gap = std::min(std::abs(bin - first), kDirectionBins - std::abs(bin - first));
+        if (gap < 2 || directions[bin] <= 0.0f) {
+            continue;
+        }
+        if (second < 0 || directions[bin] > directions[second]) {
+            second = bin;
+        }
+    }
+    // Separation on the folded axis, so 170 and 10 degrees read as 20 apart.
+    float separation = 0.0f;
+    if (second >= 0) {
+        const float raw = std::fabs((first - second) * 10.0f);
+        separation = std::min(raw, 180.0f - raw);
+    }
+
+    const auto found = static_cast<int32_t>(frame_.planes.size());
+    const bool countChanged = found != lastPlaneCount_;
+    const bool grew = std::fabs(verticalArea - lastVerticalArea_) >
+                              0.2f + 0.15f * lastVerticalArea_ ||
+                      std::fabs(horizontalArea - lastHorizontalArea_) >
+                              0.5f + 0.15f * lastHorizontalArea_;
+    if (countChanged || grew) {
+        lastPlaneCount_ = found;
+        lastVerticalArea_ = verticalArea;
+        lastHorizontalArea_ = horizontalArea;
+        __android_log_print(
+                ANDROID_LOG_INFO, kLogTag,
+                "RECONPROBE planes: %d tracked, %d horizontal (%.1f m2) and %d vertical "
+                "(%.1f m2, largest %.1f m2), in anchor space. Wall directions: strongest at "
+                "%d deg with %.1f m2, next at %d deg with %.1f m2, SEPARATED BY %.0f deg. "
+                "That separation is the number that decides whether yaw can be fixed at all: "
+                "walls all facing one way let the room slide along itself for ever, and only "
+                "two directions well apart pin it. Total area does not answer this.",
+                found, horizontal, horizontalArea, vertical, verticalArea, largestVertical,
+                first * 10, directions[first], second >= 0 ? second * 10 : -1,
+                second >= 0 ? directions[second] : 0.0f, separation);
     }
 }
 

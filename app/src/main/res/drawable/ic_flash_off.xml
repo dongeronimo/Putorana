@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The torch, off: an outlined bolt. Outlined rather than filled because the ON
+     state is the filled one, and the pair has to be readable as one control in
+     two states at a glance, over a camera image, by someone holding a phone at
+     arm's length in a dark room.
+
+     Drawn here for the same reason the hamburger and the overflow are: the
+     overlay's icons should share a weight, and one pulled from a support library
+     is drawn against that library's own grid. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13.5,2L6,13h4.5l-1,9L18,11h-4.5L14.5,2zM11.9,6.6l-0.4,2.4h1.9l-2.9,3.8 0.4,-2.4L9,10.4z" />
+</vector>

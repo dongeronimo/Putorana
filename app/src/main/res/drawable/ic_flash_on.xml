@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The torch, on: the same bolt, filled, and amber rather than white.
+
+     Two changes and not one, deliberately. Filled against outlined survives the
+     button being small and the screen being bright; the colour survives the
+     button being glanced at rather than looked at. Amber because it is the one
+     hue nothing else in this overlay uses (the read-only caption is the nearest,
+     and it is text, not an icon) and because it is what a light being on looks
+     like. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFC24D"
+        android:pathData="M13.5,2L6,13h4.5l-1,9L18,11h-4.5L14.5,2z" />
+</vector>

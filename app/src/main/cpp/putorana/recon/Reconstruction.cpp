@@ -1,5 +1,7 @@
 #include "Reconstruction.h"
 
+#include "Internal.h"
+
 #include <open_chisel/Chisel.h>
 #include <open_chisel/ProjectionIntegrator.h>
 #include <open_chisel/camera/DepthImage.h>
@@ -8,8 +10,14 @@
 
 #include <android/log.h>
 
+// glm::angle and glm::axis for quaternions live here rather than in
+// gtc/quaternion.hpp, and naming the header is cheaper than finding that out
+// again from a link error.
+#include <glm/ext/quaternion_trigonometric.hpp>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <cmath>
@@ -111,6 +119,39 @@ ar::CameraPose RelativeTo(const ar::CameraPose& anchor, const ar::CameraPose& po
 }
 
 /**
+ * `pose`, which is camera-to-anchor, expressed camera-to-map.
+ *
+ * The whole of relocalisation's effect on integration is this one line of
+ * composition. New observations then land in the stored map's frame, in register
+ * with what is already there, instead of forming a second copy of the room at
+ * whatever angle this session's anchor happens to sit.
+ *
+ * Left-composed onto the pose's rotation, which is the side that matters:
+ * ToExtrinsic applies the vision/OpenGL axis flip on the RIGHT, so a frame change
+ * belongs on the left and the two cannot be confused for one another.
+ * */
+ar::CameraPose InMapFrame(const Rigid& mapFromAnchor, const ar::CameraPose& pose) {
+    // w FIRST for glm, LAST in ARCore's raw array. Same swap as everywhere else.
+    const glm::quat poseRotation(pose.rotation[3], pose.rotation[0], pose.rotation[1],
+                                 pose.rotation[2]);
+    const glm::vec3 poseTranslation(pose.translation[0], pose.translation[1],
+                                    pose.translation[2]);
+
+    const glm::quat rotation = mapFromAnchor.rotation * poseRotation;
+    const glm::vec3 translation = mapFromAnchor.Apply(poseTranslation);
+
+    ar::CameraPose out;
+    out.rotation[0] = rotation.x;
+    out.rotation[1] = rotation.y;
+    out.rotation[2] = rotation.z;
+    out.rotation[3] = rotation.w;
+    out.translation[0] = translation.x;
+    out.translation[1] = translation.y;
+    out.translation[2] = translation.z;
+    return out;
+}
+
+/**
  * This frame's camera image, plus the map from a depth pixel to a pixel of it.
  *
  * Returns a default-constructed (invalid) image when there is nothing usable, and
@@ -168,6 +209,9 @@ chisel::YuvColorImage BuildColorImage(const ar::CameraFrame& frame) {
 
 struct Reconstruction::Impl {
     Config config;
+
+    /** See Reconstruction::SetMapFromAnchor. Identity until a load relocalises. */
+    Rigid mapFromAnchor;
 
     std::unique_ptr<chisel::Chisel> chisel;
     chisel::ProjectionIntegrator integrator;
@@ -445,7 +489,12 @@ void Reconstruction::Integrate(const ar::CameraFrame& frame) {
     // class hands out afterwards is in that space too: chunk origins, and the
     // hits from RaycastSurface. Whoever draws or picks owes the anchor transform
     // on the way back out; OpenChiselWorld does it by parenting the chunk nodes.
-    const ar::CameraPose pose = RelativeTo(frame.anchorPose, frame.sensorPose);
+    //
+    // Then into the MAP's frame, which is the same frame for a scan that was
+    // never loaded (mapFromAnchor is identity) and a different one for a scan
+    // that was relocalised into a stored map. See SetMapFromAnchor.
+    const ar::CameraPose pose =
+            InMapFrame(impl.mapFromAnchor, RelativeTo(frame.anchorPose, frame.sensorPose));
 
     // Dropped on ENTRY, before any of the early returns below, and this is the
     // half of the colour lifetime that has to be unconditional.
@@ -1430,6 +1479,55 @@ const Config& Reconstruction::config() const {
     return impl_->config;
 }
 
+void Reconstruction::SetMapFromAnchor(const Rigid& mapFromAnchor) {
+    impl_->mapFromAnchor = mapFromAnchor;
+
+    // Yaw is the component that carries the meaning here, so it is what the log
+    // reports rather than four quaternion components nobody can read. Both frames
+    // are gravity aligned by construction, so a well-formed transform between
+    // them is a rotation about Y and nothing else; a pitch or roll that is not
+    // zero means something upstream produced a transform it should not have, and
+    // printing the axis is what would say so.
+    const glm::vec3 axis = glm::axis(mapFromAnchor.rotation);
+    const float degrees = glm::degrees(glm::angle(mapFromAnchor.rotation));
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "RECONPROBE map frame set: %.1f deg about (%.2f, %.2f, %.2f), offset "
+                        "(%.2f, %.2f, %.2f) m. The axis should be (0, +-1, 0): both frames are "
+                        "gravity aligned, so anything else means a transform with pitch or roll "
+                        "in it reached this, and the room will land tilted.",
+                        degrees, axis.x, axis.y, axis.z, mapFromAnchor.translation.x,
+                        mapFromAnchor.translation.y, mapFromAnchor.translation.z);
+}
+
+const Rigid& Reconstruction::mapFromAnchor() const {
+    return impl_->mapFromAnchor;
+}
+
+namespace detail {
+
+chisel::Chisel& Access::ChiselOf(Reconstruction& reconstruction) {
+    return *reconstruction.impl_->chisel;
+}
+
+const chisel::Chisel& Access::ChiselOf(const Reconstruction& reconstruction) {
+    return *reconstruction.impl_->chisel;
+}
+
+void Access::ForgetDerivedState(Reconstruction& reconstruction) {
+    Reconstruction::Impl& impl = *reconstruction.impl_;
+    // The same four lines MarkAllDirty opens with, and for the same reason: all
+    // of it describes chunks that are about to stop existing. Not shared with it
+    // because MarkAllDirty then REFILLS from the meshes, which is the opposite of
+    // what a load wants -- there are no meshes yet, and the world rebuild that
+    // follows a load is what calls MarkAllDirty afterwards.
+    impl.changed.clear();
+    impl.removed.clear();
+    impl.live.clear();
+    impl.remeshQueue.clear();
+}
+
+} // namespace detail
+
 namespace reconstruction_holder {
 
 namespace {
@@ -1452,5 +1550,34 @@ void Destroy() {
 }
 
 } // namespace reconstruction_holder
+
+namespace capture {
+
+namespace {
+/**
+ * On by default: a fresh app is here to scan, and the read-only state is
+ * something a LOAD puts it into rather than the state it starts in.
+ * */
+std::atomic<bool> g_enabled{true};
+} // namespace
+
+bool Enabled() {
+    // Relaxed on both sides. This gates one call per frame and orders nothing:
+    // there is no other memory whose visibility depends on it, so the only
+    // question is whether a flip is seen this frame or the next, and neither
+    // answer is wrong.
+    return g_enabled.load(std::memory_order_relaxed);
+}
+
+void SetEnabled(bool enabled) {
+    const bool was = g_enabled.exchange(enabled, std::memory_order_relaxed);
+    if (was != enabled) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "capture %s",
+                            enabled ? "resumed: depth frames are being fused again"
+                                    : "paused: the map is read-only, only meshing continues");
+    }
+}
+
+} // namespace capture
 
 } // namespace putorana::recon

@@ -4,6 +4,7 @@
 #include "ar/Subsystem.h"
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -28,6 +29,18 @@
  * */
 namespace putorana::recon {
 
+/**
+ * The one way past this class's private section, and it is deliberately a bare
+ * declaration: see recon/Internal.h, which is where it is defined and which only
+ * sources inside putorana_recon may include. Naming it here costs nothing --
+ * a struct declaration drags in no types and no Eigen -- and it is what lets the
+ * serialisation live in its own translation unit without any chisel:: type
+ * appearing on this header.
+ * */
+namespace detail {
+struct Access;
+}
+
 /** A chunk's coordinates on the reconstruction grid. Eigen::Vector3i inside. */
 struct ChunkKey {
     int32_t x = 0;
@@ -36,6 +49,36 @@ struct ChunkKey {
 
     friend bool operator==(const ChunkKey& a, const ChunkKey& b) {
         return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+};
+
+/**
+ * A rotation then a translation. No scale, ever.
+ *
+ * A quaternion and a vector rather than a mat4, because everything this type is
+ * used for composes rigid transforms with rigid transforms, and a 4x4 makes it
+ * possible to accumulate a scale or a shear through nothing worse than rounding.
+ * Between two coordinate frames of the same physical room there is no such thing
+ * as a scale, so a type that cannot express one is the type that says so.
+ * */
+struct Rigid {
+    // GLM does not default-initialise a quat unless GLM_FORCE_CTOR_INIT, so this
+    // is spelled out. The constructor takes w FIRST.
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 translation{0.0f};
+
+    /** `p` moved by this. */
+    glm::vec3 Apply(const glm::vec3& point) const { return rotation * point + translation; }
+
+    /** The transform that undoes this one. */
+    Rigid Inverse() const {
+        const glm::quat inverse = glm::conjugate(rotation);
+        return Rigid{inverse, -(inverse * translation)};
+    }
+
+    /** This applied AFTER `inner`: (*this ∘ inner)(p) == this->Apply(inner.Apply(p)). */
+    Rigid Compose(const Rigid& inner) const {
+        return Rigid{rotation * inner.rotation, rotation * inner.translation + translation};
     }
 };
 
@@ -613,6 +656,49 @@ public:
     bool RaycastSurface(const glm::vec3& origin, const glm::vec3& direction, float maxDistance,
                         SurfaceHit& hit) const;
 
+    /**
+     * Where this session's anchor sits inside the MAP's own frame.
+     *
+     * ## The frame this class works in, and why it is now two frames
+     *
+     * Until relocalisation existed there was one: everything was in ANCHOR space,
+     * the space of the local anchor this session placed, and that was also the
+     * space the voxels were written to disk in.
+     *
+     * A loaded map breaks that. Its voxels are in the anchor space of the session
+     * that BUILT it, and this session's anchor is somewhere else entirely: ARCore
+     * gives its world frame a heading from wherever the phone happened to be
+     * pointing at startup, so the two differ by an arbitrary yaw and offset. Call
+     * the stored map's frame M and this session's anchor frame A. The voxels are
+     * in M. The camera reports poses in A.
+     *
+     * This is the transform between them, M from A, and setting it is what
+     * relocalisation DOES. Two things follow from it and nothing else has to
+     * change:
+     *
+     *   - [Integrate] composes it onto the camera pose, so new observations are
+     *     fused in M, in register with what is already stored, rather than laid
+     *     down as a second copy of the room at an angle;
+     *   - the renderer composes its INVERSE onto the anchor pose when placing the
+     *     node the whole reconstruction hangs from, so the map draws over the
+     *     real surfaces. See OpenChiselWorld's `reconstructionRoot`.
+     *
+     * Identity for a scan that was never loaded, which is the case that has to
+     * keep working unchanged: M and A are then the same frame, and every
+     * composition below degenerates to what the code did before this existed.
+     *
+     * ## What it is NOT
+     *
+     * Not a correction to ARCore's tracking, and not a substitute for the anchor.
+     * Drift within a session is still the anchor's job, and this rides on top of
+     * it: the anchor keeps A honest against ARCore's own corrections, and this
+     * says where A sits in M. Setting it wrong misplaces the whole room and
+     * nothing else, which is a failure that is visible immediately rather than
+     * one that accumulates.
+     * */
+    void SetMapFromAnchor(const Rigid& mapFromAnchor);
+    const Rigid& mapFromAnchor() const;
+
     /** Chunks currently holding voxels, and chunks still waiting to be remeshed. */
     uint32_t chunkCount() const;
     uint32_t pendingRemeshCount() const;
@@ -624,6 +710,9 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
+
+    /** The serialisation, and nothing else. See [detail::Access]. */
+    friend struct detail::Access;
 };
 
 /**
@@ -641,6 +730,48 @@ Reconstruction* Create(const Config& config, std::string& error);
 void Destroy();
 
 } // namespace reconstruction_holder
+
+/**
+ * Whether depth frames are still being fused into the map.
+ *
+ * ## What it is for, and why it is not merely a convenience
+ *
+ * A loaded map lands in the CURRENT session's anchor frame, which differs from
+ * the one it was built in by an arbitrary yaw and offset (ARCore's heading is set
+ * by wherever the phone was pointing at session start). Until geometric
+ * relocalisation exists, integrating on top of a loaded map therefore lays a
+ * second copy of the room down at an angle, and carving erodes the loaded one
+ * wherever the sensor now sees through it. Saving after that writes the merge
+ * back over the file.
+ *
+ * So a load turns this OFF, and the user turns it back on deliberately. That
+ * makes a loaded scan read-only by default, which is the only state in which
+ * opening a scan cannot destroy it.
+ *
+ * ## What it does NOT stop
+ *
+ * Meshing. `Remesh` keeps running with this false, and it has to: a load marks
+ * every chunk dirty and nothing would ever draw the room otherwise. The same goes
+ * for the anchor transform, which keeps the loaded room pinned as ARCore corrects
+ * its own estimate. Only `Integrate` is gated.
+ *
+ * ## Threads
+ *
+ * An atomic, and the only thing in this header that may be touched off the render
+ * thread. The overlay's toggle is a UI-thread event and the gate is read once a
+ * frame on the render thread; the worst a race can do is fuse one more frame or
+ * one fewer, which is not a state anything can be wrong about.
+ *
+ * Process scoped, like the reconstruction it describes, so it survives the world
+ * being rebuilt and the activity being recreated. It does not survive process
+ * death, and neither do the voxels.
+ * */
+namespace capture {
+
+bool Enabled();
+void SetEnabled(bool enabled);
+
+} // namespace capture
 
 } // namespace putorana::recon
 

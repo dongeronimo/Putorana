@@ -13,9 +13,10 @@ import android.view.ViewGroup
  * An overlay that reached for the native side directly would be one posted call
  * away from working by accident.
  *
- * One method so far, and it is expected to grow: the reconstruction's controls
- * (save the TSDF, load it, clear it) all land here, which is also why this is an
- * interface the activity implements rather than a pile of lambdas per world.
+ * An interface the activity implements rather than a pile of lambdas per world,
+ * because the reconstruction's controls arrive together and mostly need the same
+ * two things: a hop to the render thread, and somewhere on this side to put the
+ * answer.
  */
 interface WorldActions {
 
@@ -25,10 +26,96 @@ interface WorldActions {
      *
      * Worth having as a control and not only as a debug path: the reconstruction
      * survives the rebuild (recon::Reconstruction is process scoped, the chunk
-     * NODES are not) so this is what re-derives the whole scene from the voxels,
-     * which is exactly the step a load has to end with.
+     * NODES are not) so this is what re-derives the whole scene from the voxels.
+     * A load ends with exactly this step, which is why [loadMap] does not need
+     * the caller to follow it with one.
      */
     fun rebuildWorld()
+
+    /** Where saved scans live. The overlay lists, names and deletes through it. */
+    val maps: MapStore
+
+    /**
+     * Writes the scan under [name], creating it or overwriting it.
+     *
+     * [onDone] gets null on success, or a message to show. It runs on the UI
+     * thread, and it can take a noticeable moment to arrive: the write happens on
+     * the render thread and the camera image is frozen until it finishes. Callers
+     * should say so rather than look broken.
+     */
+    fun saveMap(name: String, onDone: (String?) -> Unit)
+
+    /**
+     * Replaces the scan in memory with [name], and rebuilds the world so the
+     * scene follows. Same [onDone] contract as [saveMap].
+     *
+     * Refused, with a message, if the map was built at a different voxel
+     * resolution: those numbers decide what the stored coordinates mean.
+     */
+    fun loadMap(name: String, onDone: (String?) -> Unit)
+
+    /**
+     * The open map's name, or null when the scan in memory has never been saved.
+     *
+     * Asked for rather than pushed, and it has to be: this lives natively, beside
+     * the voxels, because that is the lifetime it shares (see [NativeMap]).
+     * Nothing tells this side when it changes, so an overlay reads it when it
+     * attaches and after every save or load.
+     */
+    fun openMapName(): String?
+
+    /**
+     * Whether the reconstruction is still fusing what the camera sees.
+     *
+     * False after a [loadMap], which is what makes an opened scan read-only:
+     * until relocalisation exists a loaded map sits at an arbitrary yaw and
+     * offset from the real room, so continuing to scan would lay a second copy
+     * over it and a later save would write the merge back. Setting it true is the
+     * user's decision.
+     *
+     * A property rather than a pair of calls because the overlay's control is a
+     * toggle, and a toggle reads and writes the same thing. Like [openMapName]
+     * this goes straight to native from the UI thread, which is safe for this one
+     * value and no other.
+     */
+    var scanning: Boolean
+
+    /**
+     * Whether the reconstruction, the AR planes and the camera image are on
+     * screen. Read and written like [scanning], and like it they live natively so
+     * that they survive the world being rebuilt underneath the overlay.
+     *
+     * Three separate properties rather than one call taking a layer, because
+     * that is what the controls are: three independent switches with no ordering
+     * and no interaction between them. See [NativeVisibility] for what each one
+     * is for.
+     */
+    var showReconstruction: Boolean
+    var showPlanes: Boolean
+    var showCameraFeed: Boolean
+
+    /**
+     * Whether this device has a torch. False means the control should not be
+     * offered rather than offered and refused. See [NativeFlash].
+     */
+    val flashSupported: Boolean
+
+    /**
+     * The torch.
+     *
+     * NOT a plain property like the ones above, because this one can be refused:
+     * turning it on reconfigures the running ARCore session and the session is
+     * entitled to say no. [setFlash] answers what actually happened, and a caller
+     * that assumed the press took would leave a button showing a light that is
+     * not on.
+     *
+     * Synchronous despite reconfiguring the camera, because ARCore's configure
+     * returns as soon as it has accepted: what takes a moment afterwards is the
+     * pipeline restarting, which shows up as a frame or two of black rather than
+     * as this call blocking.
+     */
+    val flashEnabled: Boolean
+    fun setFlash(enabled: Boolean): Boolean
 }
 
 /**

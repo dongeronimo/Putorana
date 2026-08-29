@@ -16,6 +16,8 @@
 # setting".
 
 add_library(putorana_recon STATIC
+        MapShape.cpp
+        MapStore.cpp
         Reconstruction.cpp
         Unproject.cpp)
 
@@ -37,3 +39,12 @@ target_link_libraries(putorana_recon
         open_chisel_fast_flags)
 
 target_link_libraries(putorana_recon PRIVATE log)
+
+# zlib, for the saved maps. Part of the NDK sysroot and of every Android device
+# since forever, so it costs nothing to link and nothing to ship -- which is most
+# of the argument for it over zstd or lz4. The other part is that the data's
+# redundancy is long runs of identical voxels (see MapStore.cpp on the plane
+# split), and deflate is already good at those; the fancier codecs win on
+# throughput, and this runs once per save.
+find_library(zlib-lib z REQUIRED)
+target_link_libraries(putorana_recon PRIVATE ${zlib-lib})

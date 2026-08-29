@@ -156,6 +156,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         putorana/worlds/WorldRegistry.cpp
         putorana/worlds/helloWorld/HelloWorld.cpp
         putorana/worlds/openChiselWorld/OpenChiselWorld.cpp
+        putorana/worlds/openChiselWorld/Visibility.cpp
         # volk's implementation unit: dlopen's libvulkan.so and defines the
         # global vk* function pointers that every other TU here resolves against.
         third_party/volk/volk.c

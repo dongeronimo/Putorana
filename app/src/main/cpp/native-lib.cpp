@@ -11,7 +11,12 @@
 #include "putorana/graphics/Device.h"
 #include "putorana/graphics/Frame.h"
 #include "putorana/graphics/Instance.h"
+#include "putorana/recon/MapStore.h"
+// For recon::capture, which lives beside the reconstruction it describes rather
+// than with the map format that switches it off.
+#include "putorana/recon/Reconstruction.h"
 #include "putorana/worlds/WorldRegistry.h"
+#include "putorana/worlds/openChiselWorld/Visibility.h"
 #include "vulkan_check.h"
 
 namespace {
@@ -147,6 +152,186 @@ Java_dev_dongeronimo_arreconstructor_NativeRenderer_setWorld(
         jobject /* this */,
         jint worldId) {
     putorana::worlds::Request(worldId);
+}
+
+// --- NativeMap --------------------------------------------------------------
+// Saving and loading the TSDF. save and load are on the RENDER THREAD, hopped
+// there by RenderThread.kt like everything under NativeRenderer: they read and
+// write recon::Reconstruction, which takes no locks because of that rule.
+// openName and forget are the exceptions, and putorana::recon::map_store holds
+// the one mutex in recon:: so that they can be.
+//
+// The path arrives from Kotlin fully formed. Which directory maps live in and
+// what they may be called is MapStore.kt's; the format is C++'s. See
+// recon/MapStore.h.
+
+namespace {
+
+/**
+ * A jstring as a std::string, or empty when it is null.
+ *
+ * GetStringUTFChars gives MODIFIED UTF-8, which differs from real UTF-8 for
+ * codepoints above the BMP and for embedded nulls. Neither reaches here: the
+ * names are validated on the Kotlin side and the paths are ASCII-ish app
+ * storage, and what the byte string is used for is fopen, which wants bytes.
+ * */
+std::string ToStdString(JNIEnv* env, jstring value) {
+    if (value == nullptr) {
+        return {};
+    }
+    const char* bytes = env->GetStringUTFChars(value, nullptr);
+    if (bytes == nullptr) {
+        return {};
+    }
+    std::string result(bytes);
+    env->ReleaseStringUTFChars(value, bytes);
+    return result;
+}
+
+/** null for success, the message otherwise. See NativeMap.kt. */
+jstring ToError(JNIEnv* env, bool ok, const std::string& error) {
+    return ok ? nullptr : env->NewStringUTF(error.c_str());
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeMap_save(
+        JNIEnv* env,
+        jobject /* this */,
+        jstring path,
+        jstring name) {
+    std::string error;
+    const bool ok = putorana::recon::map_store::Save(ToStdString(env, path),
+                                                    ToStdString(env, name), error);
+    return ToError(env, ok, error);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeMap_load(
+        JNIEnv* env,
+        jobject /* this */,
+        jstring path,
+        jstring name) {
+    std::string error;
+    const bool ok = putorana::recon::map_store::Load(ToStdString(env, path),
+                                                     ToStdString(env, name), error);
+    if (ok) {
+        // The voxels are in; the scene is not. Every chunk node on screen belongs
+        // to the map that was just replaced, and only a world rebuild drops them:
+        // OpenChiselWorld's chunk nodes die with the world, and its CreateWorld
+        // asks the reconstruction to re-report everything it holds.
+        //
+        // Here rather than in map_store because the map store must not know what
+        // a world is, and here rather than in Kotlin because a load and the
+        // rebuild that completes it should not be two things a caller can get
+        // half right.
+        putorana::worlds::Rebuild();
+    }
+    return ToError(env, ok, error);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeMap_openName(
+        JNIEnv* env,
+        jobject /* this */) {
+    return env->NewStringUTF(putorana::recon::map_store::OpenName().c_str());
+}
+
+// Whether depth is still being fused. UI thread, like openName above and for the
+// same reason: recon::capture is an atomic precisely so the overlay's toggle can
+// read and write it without a hop.
+//
+// Grouped with the map calls rather than given an object of its own because a
+// LOAD is what turns it off, and because it shares openName's lifetime and
+// threading exactly: process scoped, readable off the render thread, gone when
+// the process is.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeMap_captureEnabled(
+        JNIEnv* /* env */,
+        jobject /* this */) {
+    return putorana::recon::capture::Enabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeMap_setCaptureEnabled(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jboolean enabled) {
+    putorana::recon::capture::SetEnabled(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeMap_forget(
+        JNIEnv* env,
+        jobject /* this */,
+        jstring name) {
+    putorana::recon::map_store::Forget(ToStdString(env, name));
+}
+
+// --- NativeFlash -------------------------------------------------------------
+
+// The camera torch. UI thread: ar::Subsystem takes its own lock on every entry
+// point, which is what makes this safe while the render thread is mid-frame.
+//
+// Not on NativeRenderer, and the distinction is the same one AcquireFrame draws:
+// the SESSION is process scoped and outlives every Device, so a torch left on
+// stays on across a trip to background, which is what anyone holding the phone
+// would expect of a torch.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeFlash_nativeSupported(
+        JNIEnv* /* env */,
+        jobject /* this */) {
+    const putorana::ar::Subsystem* subsystem = putorana::ar::subsystem_holder::Get();
+    return subsystem != nullptr && subsystem->flashSupported() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeFlash_nativeEnabled(
+        JNIEnv* /* env */,
+        jobject /* this */) {
+    const putorana::ar::Subsystem* subsystem = putorana::ar::subsystem_holder::Get();
+    return subsystem != nullptr && subsystem->flashEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeFlash_nativeSetEnabled(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jboolean enabled) {
+    putorana::ar::Subsystem* subsystem = putorana::ar::subsystem_holder::Get();
+    if (subsystem == nullptr) {
+        return JNI_FALSE;
+    }
+    return subsystem->SetFlashEnabled(enabled == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+// --- NativeVisibility --------------------------------------------------------
+
+// What the reconstruction world draws. UI thread, like the capture toggle above
+// and for the same reason: the state behind these is an atomic per layer,
+// written here and read once per frame on the render thread.
+//
+// The layer arrives as an int and is range checked on the far side. See
+// putorana::worlds::openChisel::visibility::Layer, whose numbering
+// NativeVisibility.kt repeats.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeVisibility_nativeVisible(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jint layer) {
+    namespace visibility = putorana::worlds::openChisel::visibility;
+    return visibility::Visible(static_cast<visibility::Layer>(layer)) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_dongeronimo_arreconstructor_NativeVisibility_nativeSetVisible(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jint layer,
+        jboolean visible) {
+    namespace visibility = putorana::worlds::openChisel::visibility;
+    visibility::SetVisible(static_cast<visibility::Layer>(layer), visible == JNI_TRUE);
 }
 
 // --- NativeProfiler ---------------------------------------------------------

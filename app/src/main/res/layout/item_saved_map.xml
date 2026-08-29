@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One saved scan in the list. Inflated once per file; see OpenChiselUi.
+
+     Two targets in one row, and they do different things, so the delete button
+     has its own background and its own bounds rather than being a third line of
+     text. Tapping the row loads; tapping the bin asks first. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="?attr/selectableItemBackground"
+    android:gravity="center_vertical"
+    android:minHeight="52dp"
+    android:orientation="horizontal"
+    android:paddingStart="16dp"
+    android:paddingEnd="4dp">
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="8dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/name"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="middle"
+            android:singleLine="true"
+            android:textColor="#FFFFFFFF"
+            android:textSize="15sp"
+            tools:text="Obra Rua Tal - sala" />
+
+        <!-- Size and date, both read off the file rather than out of its header:
+             a listing that had to decompress every map to say how big it was
+             would be the slowest thing in the app. -->
+        <TextView
+            android:id="@+id/detail"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:singleLine="true"
+            android:textColor="#FFAAAAAA"
+            android:textSize="12sp"
+            tools:text="2.4 MB - 11 Aug 14:02" />
+
+    </LinearLayout>
+
+    <ImageButton
+        android:id="@+id/delete"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/recon_delete"
+        android:scaleType="center"
+        android:src="@drawable/ic_delete" />
+
+</LinearLayout>

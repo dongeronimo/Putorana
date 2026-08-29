@@ -1,5 +1,6 @@
 #include "OpenChiselWorld.h"
 
+#include "Visibility.h"
 #include "behavours/SpawnOnTapBehaviour.h"
 #include "graphics/ChunkMaterial.h"
 #include "graphics/Device.h"
@@ -107,6 +108,212 @@ constexpr uint32_t kChunkIndexCapacity = kChunkVertexCapacity * 5;
  * */
 constexpr float kChunkColorMix = 1.0f;
 
+// --- the AR planes --------------------------------------------------------
+
+/**
+ * The most boundary vertices one plane may have, and the mesh capacities that
+ * follow from it.
+ *
+ * ARCore documents no upper bound on the polygon it returns, so this is a guess
+ * with a measurement behind it: OpenChiselWorld::largestPolygonVertices reports
+ * the largest actually seen, and the value here is meant to be revised down or
+ * up once a real room has spoken. A mesh capacity is fixed at creation (see
+ * MeshStorage::Mutable) so a plane over the limit is DROPPED for the frame
+ * rather than drawn truncated, which for a convex boundary would be a wedge cut
+ * out of the middle of a wall.
+ *
+ * Twice the polygon in vertices because the mesh is double sided and each side
+ * needs its own normal; six indices per fan step for the same reason.
+ *
+ * The cost is per plane, all of it reserved up front and kFramesInFlight times
+ * over: about 19 KiB each here, against a room's worth of planes, which is
+ * single digits. That is three orders of magnitude below what the chunk meshes
+ * cost and is why this is sized generously and the chunk capacity is not.
+ * */
+constexpr uint32_t kPlanePolygonCapacity = 128;
+constexpr uint32_t kPlaneVertexCapacity = (kPlanePolygonCapacity + 1) * 2;
+constexpr uint32_t kPlaneIndexCapacity = kPlanePolygonCapacity * 6;
+
+/**
+ * How far the boundary normals are bent away from the plane's own, as the cosine
+ * and sine of the angle. About 52 degrees.
+ *
+ * ## Why a flat surface is given normals it does not have
+ *
+ * A plane's real normal is constant over the whole polygon, so a diffuse term
+ * computed from it is one number for the entire surface: it draws as a single
+ * flat tone, which is indistinguishable from no lighting at all, and two
+ * overlapping planes of the same kind become one shape with no seam. Worse, every
+ * wall facing away from mesh_flat.frag's baked light direction lands on the
+ * ambient floor together, so half the walls in a room come out the same dark
+ * grey.
+ *
+ * Bending the boundary normals outward, leaving the centre's alone, makes the
+ * interpolated normal sweep across the polygon and the existing Lambert term
+ * produce a dome: bright in the middle, falling off to a dark rim. That gives
+ * each plane a visible EDGE, which is the thing that was missing, and it also
+ * means a wall facing away from the light still catches it along part of its rim
+ * instead of going uniformly flat.
+ *
+ * ## What this is lying about
+ *
+ * Worth saying plainly, because the reconstruction next to it must never do
+ * this: these normals are a shading cue, not geometry. The surface really is
+ * flat and its true normal is the node's local +Y. Nothing reads these normals
+ * except the fragment shader, and nothing may: the plane's orientation for any
+ * measurement comes from ar::Plane::pose.
+ *
+ * The alternative that does not fake anything is a per-vertex colour lane
+ * carrying the rim falloff, which VertexFormat::Static does not have and which
+ * would cost a fourth vertex format, a new material and a new pair of shaders to
+ * add. This is one line of vertex maths.
+ * */
+constexpr float kPlaneRimLift = 0.62f;
+constexpr float kPlaneRimTilt = 0.78f;
+
+/**
+ * How many colours each plane kind gets. Four is enough that adjacent patches
+ * of the same kind rarely collide and few enough that all twelve stay
+ * distinguishable at a glance.
+ * */
+constexpr size_t kPlaneShadesPerKind = 4;
+
+/**
+ * A plane's colour slot, from its id.
+ *
+ * The KIND picks the family and the id picks one of four within it, so a floor
+ * is always greenish and a wall always warm while two separate walls are still
+ * two colours. That second half is the point: ARCore merges planes constantly,
+ * and a merge is only observable if the thing that disappeared had its own
+ * colour.
+ *
+ * Murmur3's finaliser rather than the id itself, because the id is an allocation
+ * address: its low bits are alignment zeroes and taking them modulo four would
+ * hand most planes the same slot.
+ * */
+size_t PlaneColorSlot(uint64_t id, size_t kind) {
+    uint64_t mixed = id;
+    mixed ^= mixed >> 33;
+    mixed *= 0xff51afd7ed558ccdULL;
+    mixed ^= mixed >> 33;
+    return kind * kPlaneShadesPerKind + static_cast<size_t>(mixed % kPlaneShadesPerKind);
+}
+
+/**
+ * ARCore's world-to-anchor conversion, as this app's rigid transform.
+ *
+ * One place rather than two: both the reconstruction root and the anchor root
+ * need it every frame, and the quaternion component order is the kind of detail
+ * that goes wrong once and then goes wrong again in the copy.
+ * */
+recon::Rigid WorldFromAnchor(const ar::CameraPose& pose) {
+    recon::Rigid rigid;
+    // glm's quat constructor takes w FIRST; ARCore's raw array has it LAST.
+    rigid.rotation = glm::quat(pose.rotation[3], pose.rotation[0], pose.rotation[1],
+                               pose.rotation[2]);
+    rigid.translation = glm::vec3(pose.translation[0], pose.translation[1], pose.translation[2]);
+    return rigid;
+}
+
+/**
+ * Turns one plane's boundary into a double-sided triangle fan, in the plane's
+ * own local space. False, having emptied both buffers, when there is nothing
+ * drawable: fewer than three vertices, or more than the mesh can hold.
+ *
+ * ## Why a fan is enough, and why it starts at the CENTROID
+ *
+ * ARCore's polygon is documented convex, so every triangle of a fan lies inside
+ * it wherever the fan starts; a general polygon would need an ear clip. Starting
+ * at the average of the boundary rather than at vertex 0 costs one extra vertex
+ * and buys the thing that makes these readable: a point in the MIDDLE, which is
+ * where the normals are left alone while the boundary's are bent outward. See
+ * kPlaneRimLift. Fanning from a corner has no interior vertex to shade from.
+ *
+ * ## Why double sided, and why the winding is computed rather than assumed
+ *
+ * FlatColorMaterial culls back faces, so a plane built with the wrong winding is
+ * not merely dark, it is INVISIBLE, and invisible from the side you happen to be
+ * standing on reads as "ARCore did not find that wall". ARCore documents no
+ * order for these vertices, and its own sample renderer avoids the question by
+ * disabling culling.
+ *
+ * So both sides are emitted, which is what a plane you are inspecting wants
+ * anyway: you walk around a wall and see it from both faces. And which side gets
+ * the +Y normal is decided from the data, by the shoelace sum. Only the winding
+ * decides which triangles survive culling; the NORMALS decide which side is lit,
+ * and those two agreeing is what this computes rather than guesses.
+ *
+ * The sign: for points laid out as (x, 0, z), the right-hand normal of the fan
+ * 0, i, i+1 works out to -2 times the 2D signed area over (x, z). A POSITIVE
+ * shoelace therefore means that order draws the UNDERSIDE, and the up-facing set
+ * has to run the other way round.
+ * */
+bool BuildPlaneMesh(const std::vector<float>& polygon, std::vector<StaticVertex>& vertices,
+                    std::vector<uint32_t>& indices) {
+    vertices.clear();
+    indices.clear();
+
+    const size_t count = polygon.size() / 2;
+    if (count < 3 || count > kPlanePolygonCapacity) {
+        return false;
+    }
+
+    double twiceArea = 0.0;
+    glm::vec2 centroid(0.0f);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t next = (i + 1) % count;
+        twiceArea += static_cast<double>(polygon[i * 2]) * polygon[next * 2 + 1] -
+                     static_cast<double>(polygon[next * 2]) * polygon[i * 2 + 1];
+        centroid += glm::vec2(polygon[i * 2], polygon[i * 2 + 1]);
+    }
+    centroid /= static_cast<float>(count);
+    const bool reversed = twiceArea > 0.0;
+
+    // The first block faces up, the second faces down, same positions, each
+    // starting with its centroid. A shared block with two index orders would be
+    // smaller and would light one of the two sides from behind, which on a
+    // hardcoded directional light is the difference between a wall and a black
+    // rectangle.
+    const auto ring = static_cast<uint32_t>(count + 1);
+    vertices.resize((count + 1) * 2);
+
+    const glm::vec3 middle(centroid.x, 0.0f, centroid.y);
+    vertices[0] = StaticVertex{middle, glm::vec3(0.0f, 1.0f, 0.0f), glm::vec2(0.0f)};
+    vertices[ring] = StaticVertex{middle, glm::vec3(0.0f, -1.0f, 0.0f), glm::vec2(0.0f)};
+
+    for (size_t i = 0; i < count; ++i) {
+        const glm::vec2 planar(polygon[i * 2], polygon[i * 2 + 1]);
+        const glm::vec2 offset = planar - centroid;
+        const float distance = glm::length(offset);
+        // A boundary vertex sitting on the centroid has no outward direction, so
+        // it keeps the plane's own normal. Only a degenerate polygon does this.
+        const glm::vec2 outward = distance > 1e-4f ? offset / distance : glm::vec2(0.0f);
+        const glm::vec3 normal = glm::normalize(glm::vec3(
+                outward.x * kPlaneRimTilt, kPlaneRimLift, outward.y * kPlaneRimTilt));
+
+        const glm::vec3 position(planar.x, 0.0f, planar.y);
+        vertices[1 + i] = StaticVertex{position, normal, glm::vec2(0.0f)};
+        vertices[ring + 1 + i] = StaticVertex{
+                position, glm::vec3(normal.x, -normal.y, normal.z), glm::vec2(0.0f)};
+    }
+
+    // One triangle per boundary EDGE now, wrapping, rather than one per interior
+    // diagonal: a fan from the centroid closes the loop.
+    indices.reserve(count * 6);
+    for (size_t i = 0; i < count; ++i) {
+        const auto a = static_cast<uint32_t>(1 + i);
+        const auto b = static_cast<uint32_t>(1 + (i + 1) % count);
+        if (reversed) {
+            indices.insert(indices.end(), {0u, b, a});
+            indices.insert(indices.end(), {ring, ring + a, ring + b});
+        } else {
+            indices.insert(indices.end(), {0u, a, b});
+            indices.insert(indices.end(), {ring, ring + b, ring + a});
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool OpenChiselWorld::CreateRenderPasses(const Swapchain& swapchain, std::string& error) {
@@ -202,6 +409,15 @@ bool OpenChiselWorld::CreateWorld(std::string& error) {
         // See the comment on `reconstructionRoot`.
         reconstructionRoot = root().AddChild(Node::Create("ReconstructionRoot"));
 
+        // Anchor space to world space, for the AR planes, and deliberately a
+        // SECOND node carrying what looks like the same transform. See the
+        // comment on `anchorRoot`: they diverge the day relocalisation lands,
+        // and watching them diverge is the point.
+        anchorRoot = root().AddChild(Node::Create("AnchorRoot"));
+        if (!CreatePlaneMaterials(error)) {
+            return false;
+        }
+
         // The room, as something a ray can hit. One node for the whole
         // reconstruction; see the comment on `worldCollider` for why not one per
         // chunk. It draws nothing, and it is a pure handle: what the query
@@ -238,6 +454,76 @@ bool OpenChiselWorld::CreateWorld(std::string& error) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
                             "OpenChiselWorld ready: no ARCore, so nothing to reconstruct and "
                             "nothing to draw");
+    }
+    return true;
+}
+
+bool OpenChiselWorld::CreatePlaneMaterials(std::string& error) {
+    static_assert(3 * kPlaneShadesPerKind == kPlaneMaterialCount,
+                  "one family of shades per ar::PlaneKind, and there are three kinds");
+
+    // FlatColorMaterial and not a new material: it is already what the tap marker
+    // uses, so the (FlatColorMaterial, Static) pipeline exists whether or not
+    // planes are drawn, and twelve instances of it are twelve descriptor sets
+    // against that one pipeline. The "coloured phong" this needed was already in
+    // the project.
+    //
+    // ## Why twelve and not three
+    //
+    // Three, one per kind, was the first attempt and it failed on the thing the
+    // planes are drawn FOR. Every wall in a room is the same kind, so every wall
+    // was the same red, and two patches ARCore was about to merge looked like one
+    // patch before the merge and one patch after it. A merge that cannot be seen
+    // cannot be checked.
+    //
+    // So the kind picks the family and the plane's id picks one of four inside
+    // it: kinds stay readable, individuals stay separable. See PlaneColorSlot.
+    //
+    // ## Why these colours
+    //
+    // Picked against what is already on screen rather than for taste: the
+    // reconstruction falls back to blue, the tap marker is orange, and the camera
+    // feed behind everything is a room. Greens for up, violets and blues for
+    // down, warm for vertical, and nothing in any family close enough to a member
+    // of another to be misread as it.
+    //
+    // A fixed palette rather than a colour per plane, because a Material is owned
+    // by the World, keyed by name and never removed. One per plane would leak a
+    // descriptor set and a uniform buffer every time ARCore invents a plane,
+    // which during a scan is constantly.
+    struct Entry {
+        const char* name;
+        glm::vec4 color;
+    };
+    const Entry entries[kPlaneMaterialCount] = {
+            // Horizontal, facing up: floors, table tops, the top of a cabinet.
+            {"PlaneUp0", glm::vec4(0.25f, 0.85f, 0.40f, 1.0f)},
+            {"PlaneUp1", glm::vec4(0.60f, 0.90f, 0.20f, 1.0f)},
+            {"PlaneUp2", glm::vec4(0.10f, 0.78f, 0.68f, 1.0f)},
+            {"PlaneUp3", glm::vec4(0.45f, 0.70f, 0.35f, 1.0f)},
+            // Horizontal, facing down: ceilings and the underside of things.
+            {"PlaneDown0", glm::vec4(0.62f, 0.42f, 0.95f, 1.0f)},
+            {"PlaneDown1", glm::vec4(0.35f, 0.55f, 0.95f, 1.0f)},
+            {"PlaneDown2", glm::vec4(0.80f, 0.50f, 0.88f, 1.0f)},
+            {"PlaneDown3", glm::vec4(0.45f, 0.35f, 0.75f, 1.0f)},
+            // Vertical: walls, doors, cupboard fronts, a glass shower screen.
+            {"PlaneWall0", glm::vec4(0.95f, 0.32f, 0.32f, 1.0f)},
+            {"PlaneWall1", glm::vec4(0.92f, 0.28f, 0.58f, 1.0f)},
+            {"PlaneWall2", glm::vec4(0.98f, 0.62f, 0.28f, 1.0f)},
+            {"PlaneWall3", glm::vec4(0.78f, 0.24f, 0.20f, 1.0f)},
+    };
+
+    for (size_t index = 0; index < planeMaterials.size(); ++index) {
+        auto material = FlatColorMaterial::Create(device(), entries[index].color, error);
+        if (material == nullptr) {
+            return false;
+        }
+        planeMaterials[index] = AddMaterial(entries[index].name, std::move(material));
+        if (planeMaterials[index] == nullptr) {
+            error = std::string("OpenChiselWorld: material name '") + entries[index].name +
+                    "' is already taken";
+            return false;
+        }
     }
     return true;
 }
@@ -309,6 +595,13 @@ void OpenChiselWorld::Update(float deltaSeconds) {
                 // has to be this frame's or the geometry lands where the phone
                 // used to be.
                 UpdateReconstruction(*arFrame);
+
+                // The planes are borrowed for the length of this call too, for a
+                // milder reason: the polygons are owned rather than borrowed, but
+                // the vector holding them is rebuilt in place by the next
+                // Subsystem::Update, so a reference taken out of the guard would
+                // be pointing at another plane's boundary a frame later.
+                UpdatePlanes(*arFrame);
             }
         }
     }
@@ -320,6 +613,18 @@ void OpenChiselWorld::Update(float deltaSeconds) {
 }
 
 void OpenChiselWorld::UpdateReconstruction(const ar::CameraFrame& frame) {
+    // First, and above every early return below, because whether the room is on
+    // screen is not a question about tracking. One assignment on the node the
+    // whole reconstruction hangs from; see Node::visible for why this is a flag
+    // rather than the subtree being taken out of the tree.
+    //
+    // The collider is a child of this node and is NOT affected: hiding the
+    // reconstruction still leaves tap-to-spawn hitting the real surface, which is
+    // most of the reason the flag stops at the mesh pass.
+    if (reconstructionRoot != nullptr) {
+        reconstructionRoot->visible = visibility::Visible(visibility::Layer::Reconstruction);
+    }
+
     recon::Reconstruction* reconstruction = recon::reconstruction_holder::Get();
     if (reconstruction == nullptr || chunkMaterial == nullptr || !frame.tracking) {
         return;
@@ -341,23 +646,38 @@ void OpenChiselWorld::UpdateReconstruction(const ar::CameraFrame& frame) {
         return;
     }
 
-    // Anchor space to world space, for everything hanging below. One assignment,
-    // and the whole room follows ARCore's correction; see `reconstructionRoot`.
+    // MAP space to world space, for everything hanging below. One assignment, and
+    // the whole room follows both ARCore's correction and any relocalisation; see
+    // `reconstructionRoot`.
+    //
+    // Two transforms composed, and they answer different questions. The anchor
+    // pose is world-from-ANCHOR and absorbs ARCore's corrections to its own
+    // estimate within this session. `mapFromAnchor` is where this session's
+    // anchor sits inside the loaded map's frame, and it is what relocalisation
+    // sets; its INVERSE is the anchor-from-map half needed here. For a scan that
+    // was never loaded it is identity and this is exactly what it always was.
     if (reconstructionRoot != nullptr) {
-        reconstructionRoot->position = glm::vec3(frame.anchorPose.translation[0],
-                                                 frame.anchorPose.translation[1],
-                                                 frame.anchorPose.translation[2]);
-        // glm's quat constructor takes w FIRST; ARCore's raw array has it LAST.
-        reconstructionRoot->SetRotation(glm::quat(
-                frame.anchorPose.rotation[3], frame.anchorPose.rotation[0],
-                frame.anchorPose.rotation[1], frame.anchorPose.rotation[2]));
+        const recon::Rigid worldFromAnchor = WorldFromAnchor(frame.anchorPose);
+        const recon::Rigid worldFromMap =
+                worldFromAnchor.Compose(reconstruction->mapFromAnchor().Inverse());
+        reconstructionRoot->position = worldFromMap.translation;
+        reconstructionRoot->SetRotation(worldFromMap.rotation);
     }
 
     // The whole frame, not its pieces. Depth, colour and pose have to come from
     // one frame or the colour lands on geometry the phone has already moved away
     // from, and Reconstruction is where the choice of sensor pose over display
     // pose belongs. See Reconstruction::Integrate.
-    reconstruction->Integrate(frame);
+    //
+    // Gated, and ONLY this call is. A loaded map is read-only until the user says
+    // otherwise (recon::capture), but it still has to be meshed and it still has
+    // to follow the anchor -- so the remesh below and the transform above both
+    // run regardless. Skipping the remesh with this false would mean a loaded map
+    // never appeared at all, since a load marks every one of its chunks dirty and
+    // meshes none of them.
+    if (recon::capture::Enabled()) {
+        reconstruction->Integrate(frame);
+    }
     reconstruction->Remesh(kRemeshBudgetPerFrame);
     reconstruction->CollectUpdates(chunkChanged, chunkRemoved);
 
@@ -482,6 +802,149 @@ void OpenChiselWorld::UpdateReconstruction(const ar::CameraFrame& frame) {
     }
 }
 
+void OpenChiselWorld::UpdatePlanes(const ar::CameraFrame& frame) {
+    if (anchorRoot == nullptr) {
+        return;
+    }
+    anchorRoot->visible = visibility::Visible(visibility::Layer::Planes);
+
+    // frame.planes is EMPTY while the anchor cannot be believed, by design, and
+    // the sweep below would read that as ARCore having dropped every plane at
+    // once and retire the lot. It has not: this is the second after a resume,
+    // and the same planes come back with the same ids. Leaving the nodes where
+    // they are and simply not moving them is the honest answer for that window.
+    if (!frame.anchorTracking) {
+        return;
+    }
+
+    const recon::Rigid worldFromAnchor = WorldFromAnchor(frame.anchorPose);
+    anchorRoot->position = worldFromAnchor.translation;
+    anchorRoot->SetRotation(worldFromAnchor.rotation);
+
+    for (auto& [id, entry] : planeNodes) {
+        entry.seen = false;
+    }
+
+    for (const ar::Plane& plane : frame.planes) {
+        PlaneNode& entry = planeNodes[plane.id];
+
+        if (entry.node == nullptr) {
+            if (!planePool.empty()) {
+                // A node and a mesh from a plane ARCore merged away. See
+                // `planePool` for why this is reuse rather than destruction.
+                entry = std::move(planePool.back());
+                planePool.pop_back();
+            } else {
+                // Under anchorRoot, not reconstructionRoot: plane poses are in
+                // anchor space and stay there even after a map has been
+                // relocalised into a frame of its own.
+                entry.node = anchorRoot->AddChild(Node::Create("plane"));
+            }
+            entry.node->arPlane = graphics::ArPlane{plane.id};
+        }
+        entry.seen = true;
+
+        if (entry.mesh == nullptr) {
+            MeshDesc desc;
+            desc.name = "plane";
+            // Static, not Reconstructed: this is a flat polygon with one normal
+            // per side and no per-vertex colour to carry, and it shares the tap
+            // marker's pipeline exactly because of that.
+            desc.format = VertexFormat::Static;
+            // Mutable, and rewritten every single frame rather than on a change:
+            // ARCore grows and re-cuts a plane's boundary continuously for as
+            // long as it is looking at it.
+            desc.storage = MeshStorage::Mutable;
+            desc.vertexCapacity = kPlaneVertexCapacity;
+            desc.indexCapacity = kPlaneIndexCapacity;
+
+            std::string error;
+            std::unique_ptr<Mesh> mesh =
+                    Mesh::Create(device().allocator().handle(), desc, error);
+            if (mesh == nullptr) {
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag, "plane mesh: %s", error.c_str());
+                continue;
+            }
+            entry.mesh = AddMesh(std::move(mesh));
+        }
+
+        // --- the measurement that settles kPlanePolygonCapacity ---
+        const auto polygonVertices = static_cast<uint32_t>(plane.polygon.size() / 2);
+        largestPolygonVertices = std::max(largestPolygonVertices, polygonVertices);
+        if (polygonVertices > kPlanePolygonCapacity) {
+            ++planeOverflowCount;
+        }
+
+        if (!BuildPlaneMesh(plane.polygon, entry.vertices, entry.indices)) {
+            // Too few vertices to be a polygon, or too many for the mesh. The
+            // node stays and stops drawing: ARCore re-cuts these constantly, so
+            // the next frame may well be fine.
+            entry.node->renderable.reset();
+            continue;
+        }
+
+        entry.node->position = glm::vec3(plane.pose.translation[0], plane.pose.translation[1],
+                                         plane.pose.translation[2]);
+        // w FIRST for glm, LAST in ARCore's array. Same trap as the anchor pose.
+        entry.node->SetRotation(glm::quat(plane.pose.rotation[3], plane.pose.rotation[0],
+                                          plane.pose.rotation[1], plane.pose.rotation[2]));
+
+        if (!entry.node->renderable.has_value()) {
+            entry.node->renderable = Renderable(*entry.mesh);
+        }
+        // Assigned every frame rather than once, because the KIND is not fixed:
+        // ARCore reclassifies a plane as it sees more of it, and a patch of floor
+        // that turns out to be a wall should change colour when it does. The
+        // shade within the family does not move, because it comes from the id.
+        const auto kind = static_cast<size_t>(plane.kind);
+        entry.node->renderable->material =
+                planeMaterials[PlaneColorSlot(plane.id, kind < 3 ? kind : 0)];
+    }
+
+    // Whatever ARCore stopped publishing. Retired rather than destroyed, and
+    // stripped of both the renderable and the id on the way out so that a pooled
+    // node cannot draw the wall of a plane that no longer exists.
+    for (auto it = planeNodes.begin(); it != planeNodes.end();) {
+        if (it->second.seen) {
+            ++it;
+            continue;
+        }
+        PlaneNode retired = std::move(it->second);
+        it = planeNodes.erase(it);
+        if (retired.node != nullptr) {
+            retired.node->renderable.reset();
+            retired.node->arPlane.reset();
+        }
+        planePool.push_back(std::move(retired));
+    }
+
+    // In steps of 8, so a scan reports the handful of times the boundary gets
+    // genuinely more complicated instead of once per vertex ARCore adds.
+    if (largestPolygonVertices >= lastReportedPolygonVertices + 8) {
+        lastReportedPolygonVertices = largestPolygonVertices;
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "RECONPROBE plane polygons: largest so far %u vertices of the %u a "
+                            "plane mesh can hold, %u dropped for exceeding it, %zu planes drawn "
+                            "and %zu nodes pooled. This is the number kPlanePolygonCapacity is "
+                            "guessing at.",
+                            largestPolygonVertices, kPlanePolygonCapacity, planeOverflowCount,
+                            planeNodes.size(), planePool.size());
+    }
+}
+
+void OpenChiselWorld::UploadPlanes(uint32_t frameIndex) {
+    for (auto& [id, entry] : planeNodes) {
+        if (entry.mesh == nullptr || entry.indices.empty()) {
+            continue;
+        }
+        // Unconditionally, every frame. See PlaneNode::vertices for why there is
+        // no dirty flag here when the chunks need one.
+        entry.mesh->Update(frameIndex, entry.vertices.data(),
+                           static_cast<uint32_t>(entry.vertices.size()), entry.indices.data(),
+                           static_cast<uint32_t>(entry.indices.size()));
+    }
+}
+
 void OpenChiselWorld::UploadDirtyChunks(uint32_t frameIndex) {
     recon::Reconstruction* reconstruction = recon::reconstruction_holder::Get();
     if (reconstruction == nullptr) {
@@ -539,11 +1002,21 @@ void OpenChiselWorld::Render(const FrameContext& frame) {
     // No GpuScope: this is CPU work into mapped memory and records no commands,
     // so a GPU timestamp around it would measure nothing.
     UploadDirtyChunks(frame.frameIndex);
+    UploadPlanes(frame.frameIndex);
+
+    // Whether the user wants the room behind the geometry at all.
+    //
+    // The upload is skipped along with the drawing, which is the point: it is a
+    // memcpy of half a megabyte and two image copies per frame, and turning the
+    // feed off should stop paying for it rather than pay and discard. The cost is
+    // that the first frame after turning it back on shows the last image
+    // uploaded, one frame stale, which nobody will see.
+    const bool wantFeed = visibility::Visible(visibility::Layer::CameraFeed);
 
     // The camera image goes up first, and outside any rendering scope, because
     // buffer-to-image copies and image barriers are both illegal inside one.
     // It opens no scope of its own: the final pass is what draws it.
-    if (cameraFeed != nullptr) {
+    if (cameraFeed != nullptr && wantFeed) {
         if (const ar::Subsystem* subsystem = ar::subsystem_holder::Get()) {
             // The guard holds the subsystem's lock across the upload. Without it,
             // the activity pausing mid-frame releases the ArImage being copied
@@ -554,8 +1027,10 @@ void OpenChiselWorld::Render(const FrameContext& frame) {
         }
     }
 
-    // Transparent only when there is actually a feed behind it to reveal.
-    const bool hasFeed = cameraFeed != nullptr && cameraFeed->ready();
+    // Transparent only when there is actually a feed behind it to reveal. With
+    // the feed off that has to go back to false or the geometry is composited
+    // over a hole rather than over the clear colour.
+    const bool hasFeed = wantFeed && cameraFeed != nullptr && cameraFeed->ready();
     {
         GpuScope scope(frame, "mesh");
         meshPass->Render(frame, root(), hasFeed);
@@ -569,7 +1044,13 @@ void OpenChiselWorld::Render(const FrameContext& frame) {
     }
     {
         GpuScope scope(frame, "final");
-        finalPass->Render(frame, *color, cameraFeed.get());
+        // Null is exactly what the pass already handles for a device with no
+        // camera at all: it binds a one-texel placeholder and the mix factor is 1
+        // everywhere, so nothing of it can show. Toggling this does cost one
+        // vkDeviceWaitIdle inside FinalPass::PointAt, because the descriptor set
+        // it rewrites may be bound by a frame still in flight. Once per press of
+        // a switch, not per frame.
+        finalPass->Render(frame, *color, wantFeed ? cameraFeed.get() : nullptr);
     }
 }
 

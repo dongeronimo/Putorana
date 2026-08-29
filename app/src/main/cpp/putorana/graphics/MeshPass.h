@@ -162,7 +162,15 @@ private:
 
     const MaterialPipeline* PipelineFor(const Material& material, VertexFormat format);
 
-    void Collect(Node& node, std::vector<DrawItem>& items, const Node*& cameraNode);
+    /**
+     * `inheritedVisible` is the AND of Node::visible all the way down from the
+     * root. Carried as an argument rather than read off each node because
+     * visibility is inherited and a node cannot see its ancestors' answer.
+     *
+     * A hidden subtree is still walked; see the comment on Node::visible.
+     * */
+    void Collect(Node& node, std::vector<DrawItem>& items, const Node*& cameraNode,
+                 bool inheritedVisible);
 
     Device* device_ = nullptr;
     VkDevice handle_ = VK_NULL_HANDLE;

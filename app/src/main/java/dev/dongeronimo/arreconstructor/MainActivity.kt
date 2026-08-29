@@ -184,12 +184,62 @@ class MainActivity : AppCompatActivity() {
      * [VulkanSurfaceView]'s.
      */
     private fun setUpWorldUi() {
+        val maps = MapStore(this)
         worldUi = WorldUiHost(binding.worldUi, object : WorldActions {
             override fun rebuildWorld() {
                 // The world already showing. Asking the renderer for it again is
                 // what rebuilds it, which is the documented behaviour of
                 // setWorld and not a trick.
                 binding.vulkanSurface.setWorld(worldMenu.selected)
+            }
+
+            override val maps = maps
+
+            override fun saveMap(name: String, onDone: (String?) -> Unit) {
+                binding.vulkanSurface.saveMap(maps.pathFor(name), name, onDone)
+            }
+
+            override fun loadMap(name: String, onDone: (String?) -> Unit) {
+                binding.vulkanSurface.loadMap(maps.pathFor(name), name, onDone)
+            }
+
+            // Straight through to native, on the UI thread, which is safe for
+            // this one call and for no other: map_store holds a mutex over the
+            // open name precisely so the overlay can ask while the render thread
+            // is rendering.
+            override fun openMapName() = NativeMap.openName().ifEmpty { null }
+
+            override var scanning: Boolean
+                get() = NativeMap.captureEnabled()
+                set(value) = NativeMap.setCaptureEnabled(value)
+
+            // The render toggles, on the UI thread for the same reason: an
+            // atomic per layer on the far side.
+            override var showReconstruction: Boolean
+                get() = NativeVisibility.reconstruction
+                set(value) { NativeVisibility.reconstruction = value }
+
+            override var showPlanes: Boolean
+                get() = NativeVisibility.planes
+                set(value) { NativeVisibility.planes = value }
+
+            override var showCameraFeed: Boolean
+                get() = NativeVisibility.cameraFeed
+                set(value) { NativeVisibility.cameraFeed = value }
+
+            // The torch, which belongs to the AR session rather than to the
+            // renderer, so it goes nowhere near the render thread hop.
+            override val flashSupported: Boolean
+                get() = NativeFlash.supported
+
+            override val flashEnabled: Boolean
+                get() = NativeFlash.enabled
+
+            override fun setFlash(enabled: Boolean): Boolean {
+                NativeFlash.enabled = enabled
+                // Asked rather than assumed: a reconfigure of a running session
+                // can be refused, and the answer is what the button shows.
+                return NativeFlash.enabled
             }
         })
         worldUi.show(worldMenu.selected)

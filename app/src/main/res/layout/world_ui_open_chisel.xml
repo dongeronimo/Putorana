@@ -1,50 +1,297 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The reconstruction's control bar. Inflated into the world_ui slot in
-     activity_main.xml, which is already padded off the cutout and the gesture
-     area, so there is no inset handling here.
+<!-- The reconstruction's overlay: a bar along the bottom, and the two panels
+     that open above it.
 
-     Full width along the bottom rather than wrap_content, because this bar is
-     going to fill up: save, load and clear of the TSDF, plus a readout of what
-     has been fused. Sizing it to today's single button would mean it jumped in
-     width the first time one was added.
+     Inflated into the world_ui slot in activity_main.xml, which is already
+     padded off the cutout and the gesture area, so there is no inset handling
+     here.
 
-     clickable, which is doing real work here and is not decoration: the slot
-     itself lets taps through to the surface, and without this a tap on the bar
-     but not on a button would fall through and spawn a marker on the
-     reconstruction behind it. Captions do not need it, since there is nothing
-     under them worth protecting. -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+     ## Why the panels are views and not windows
+
+     A PopupMenu, a Spinner and an AlertDialog all put their content in a window
+     of their own. That window takes focus, taking focus drops sticky immersive
+     mode, and the system bars come back over the camera image for as long as it
+     is up. WorldMenu already refuses them for exactly that reason and this
+     follows it: a panel that is another child of this FrameLayout has no window
+     and no focus, so opening it costs nothing.
+
+     The two places this app DOES use a dialog are the name prompt and the delete
+     confirmation, and the line is drawn at modality: those interrupt on purpose,
+     they need a keyboard or a decision, and re-implementing a modal here would
+     buy a fight with the soft keyboard and nothing else.
+
+     ## Order is z order
+
+     scrim first so both panels and the bar sit above it, matching the world
+     menu: the control that opened a panel stays live while it is open. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:layout_gravity="bottom"
-    android:background="@drawable/bg_overlay_panel"
-    android:clickable="true"
-    android:gravity="center_vertical"
-    android:orientation="horizontal"
-    android:paddingStart="12dp"
-    android:paddingTop="6dp"
-    android:paddingEnd="12dp"
-    android:paddingBottom="6dp">
+    android:layout_height="match_parent">
 
-    <!-- Says which world's bar this is, which is the point of the whole split:
-         switching worlds has to visibly change the controls. -->
-    <TextView
-        android:id="@+id/title"
-        android:layout_width="0dp"
-        android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:text="@string/recon_title"
-        android:textColor="#FFFFFFFF"
-        android:textSize="13sp" />
+    <!-- Tap anywhere else to close whichever panel is open. Transparent rather
+         than dimmed: what is behind it is the camera image, and looking at that
+         is the point of the app. -->
+    <View
+        android:id="@+id/scrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone"
+        tools:visibility="gone" />
 
-    <!-- Rebuilds the world without touching the voxels. See
-         WorldActions.rebuildWorld for why that is a real control and not only a
-         debug button. -->
-    <Button
-        android:id="@+id/rebuild"
-        style="@style/OverlayButton"
+    <!-- The control bar.
+
+         Full width, and a fixed height rather than wrap_content, because the
+         overflow menu is positioned directly above it and a bar that changed
+         height with its content would take the menu's anchor with it.
+
+         clickable is doing real work and is not decoration: the world_ui slot
+         lets taps through to the surface, so without it a tap on the bar but
+         not on a button would fall through and spawn a marker on the
+         reconstruction behind it. -->
+    <LinearLayout
+        android:id="@+id/bar"
+        android:layout_width="match_parent"
+        android:layout_height="@dimen/recon_bar_height"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_overlay_panel"
+        android:clickable="true"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="4dp">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <!-- The open map's name, or a reminder that there is not one. This
+                 is what makes overwrite-on-save honest: the user can see which
+                 scan the Save button is about to replace. -->
+            <TextView
+                android:id="@+id/map_name"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="middle"
+                android:singleLine="true"
+                android:textColor="#FFFFFFFF"
+                android:textSize="13sp"
+                tools:text="Obra Rua Tal - sala" />
+
+            <!-- Shown only while capture is off, which after opening a scan is
+                 the default. The switch beside it already carries the state, and
+                 this says what the state MEANS: a toggle in its off position
+                 does not tell anyone that the map they are looking at is being
+                 protected from the camera. -->
+            <TextView
+                android:id="@+id/read_only"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="@string/recon_read_only"
+                android:textColor="#FFFFCC80"
+                android:textSize="11sp"
+                android:visibility="gone"
+                tools:visibility="visible" />
+
+        </LinearLayout>
+
+        <!-- Whether depth is still being fused. Off after a load, and turning it
+             on is a deliberate act with consequences: see WorldActions.scanning
+             and recon::capture. -->
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/scan"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:text="@string/recon_scan"
+            android:textColor="#FFFFFFFF"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/save"
+            style="@style/OverlayButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/recon_save" />
+
+        <ImageButton
+            android:id="@+id/more"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginStart="4dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/recon_more"
+            android:scaleType="center"
+            android:src="@drawable/ic_more" />
+
+    </LinearLayout>
+
+    <!-- The torch.
+
+         Its own floating button rather than a row in the overflow, and rather
+         than another control on the bar. Two reasons, both about when it gets
+         pressed: it is reached for WHILE scanning, one handed, with the phone
+         pointed at a wall and the operator not looking at the screen, so it has
+         to be a fixed target that needs no menu opened first. And the bar
+         already carries a name, a switch, a button and the overflow; a fifth
+         control there would squeeze the name column to nothing on a narrow
+         phone.
+
+         Directly above the overflow button, so the two read as a column of
+         camera controls. It sits exactly where the overflow PANEL opens, which
+         is why OpenChiselUi hides it while any panel is up: while the menu is
+         open this button is underneath it.
+
+         The state lives natively and outlives this view; see NativeFlash. -->
+    <ImageButton
+        android:id="@+id/flash"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="4dp"
+        android:layout_marginBottom="@dimen/recon_bar_gap"
+        android:background="@drawable/bg_overlay_button"
+        android:contentDescription="@string/recon_flash"
+        android:scaleType="center"
+        android:src="@drawable/ic_flash_off" />
+
+    <!-- The overflow menu. Anchored just above the bar, at the end, under the
+         button that opens it. -->
+    <LinearLayout
+        android:id="@+id/menu_panel"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="@string/recon_rebuild" />
+        android:layout_gravity="bottom|end"
+        android:layout_marginBottom="@dimen/recon_bar_gap"
+        android:background="@drawable/bg_overlay_panel"
+        android:clipToOutline="true"
+        android:minWidth="200dp"
+        android:orientation="vertical"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone"
+        tools:visibility="visible">
 
-</LinearLayout>
+        <TextView
+            android:id="@+id/menu_open"
+            style="@style/OverlayMenuRow"
+            android:text="@string/recon_open" />
+
+        <TextView
+            android:id="@+id/menu_rebuild"
+            style="@style/OverlayMenuRow"
+            android:text="@string/recon_rebuild" />
+
+        <!-- What is on screen. In the overflow rather than on the bar because
+             these are set once and then left alone while the room is scanned,
+             unlike Scan and Save, and because three more controls on a bar that
+             already carries a name, a switch, a button and this menu would push
+             the name column down to nothing on a narrow phone.
+
+             Selecting one does NOT close the panel, unlike the two rows above:
+             the reason to open this is usually to flip more than one. -->
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="6dp"
+            android:layout_marginBottom="6dp"
+            android:background="#33FFFFFF" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="16dp"
+            android:paddingEnd="20dp"
+            android:paddingBottom="2dp"
+            android:text="@string/recon_show"
+            android:textColor="#FFAAAAAA"
+            android:textSize="12sp" />
+
+        <CheckBox
+            android:id="@+id/show_reconstruction"
+            style="@style/OverlayMenuCheck"
+            android:text="@string/recon_show_reconstruction" />
+
+        <CheckBox
+            android:id="@+id/show_planes"
+            style="@style/OverlayMenuCheck"
+            android:text="@string/recon_show_planes" />
+
+        <CheckBox
+            android:id="@+id/show_camera_feed"
+            style="@style/OverlayMenuCheck"
+            android:text="@string/recon_show_camera_feed" />
+
+    </LinearLayout>
+
+    <!-- The list of saved scans. Covers the bar rather than sitting above it:
+         while a scan is being picked, the bar is not what the user is looking
+         at, and stacking it above would leave the list fighting the bar for
+         vertical space on a short screen.
+
+         wrap_content inside a FrameLayout, which is what caps it: FrameLayout
+         measures every child against the full slot, so the ScrollView inside
+         grows to whatever it needs and then stops and scrolls. A vertical
+         LinearLayout in the same role would hand the first child everything and
+         starve the rest. -->
+    <LinearLayout
+        android:id="@+id/list_panel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_overlay_panel"
+        android:clickable="true"
+        android:clipToOutline="true"
+        android:orientation="vertical"
+        android:paddingTop="10dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone"
+        tools:visibility="visible">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="6dp"
+            android:text="@string/recon_saved_scans"
+            android:textColor="#FFAAAAAA"
+            android:textSize="12sp" />
+
+        <!-- Shown instead of the rows, not beside them; see OpenChiselUi. -->
+        <TextView
+            android:id="@+id/list_empty"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="16dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="14dp"
+            android:text="@string/recon_no_scans"
+            android:textColor="#FFFFFFFF"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <ScrollView
+            android:id="@+id/list_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:scrollbars="vertical">
+
+            <LinearLayout
+                android:id="@+id/list_rows"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+        </ScrollView>
+
+    </LinearLayout>
+
+</FrameLayout>

@@ -296,12 +296,18 @@ const MaterialPipeline* MeshPass::PipelineFor(const Material& material, VertexFo
     return built.pipeline != VK_NULL_HANDLE ? &inserted->second : nullptr;
 }
 
-void MeshPass::Collect(Node& node, std::vector<DrawItem>& items, const Node*& cameraNode) {
+void MeshPass::Collect(Node& node, std::vector<DrawItem>& items, const Node*& cameraNode,
+                       bool inheritedVisible) {
     if (cameraNode == nullptr && node.camera != nullptr) {
         cameraNode = &node; // first camera found is THE camera
     }
 
-    if (node.renderable.has_value() && node.renderable->DrawnIn(RenderPassBit::Main)) {
+    // BEFORE the renderable check and AFTER the camera one, which is the whole
+    // of the semantics: hiding a node takes it and its descendants off the
+    // screen and changes nothing else about them.
+    const bool visible = inheritedVisible && node.visible;
+
+    if (visible && node.renderable.has_value() && node.renderable->DrawnIn(RenderPassBit::Main)) {
         const Renderable& renderable = *node.renderable;
         // Frustum culling belongs right here, before an object costs a pipeline
         // lookup and a slot in the object buffer. Not implemented yet (there is
@@ -325,7 +331,7 @@ void MeshPass::Collect(Node& node, std::vector<DrawItem>& items, const Node*& ca
     }
 
     for (const std::unique_ptr<Node>& child : node.children()) {
-        Collect(*child, items, cameraNode);
+        Collect(*child, items, cameraNode, visible);
     }
 }
 
@@ -340,7 +346,7 @@ void MeshPass::Render(const FrameContext& frame, Node& root, bool transparentCle
     // frame. Nothing is computed here.
     items_.clear();
     const Node* cameraNode = nullptr;
-    Collect(root, items_, cameraNode);
+    Collect(root, items_, cameraNode, true);
 
     if (cameraNode == nullptr) {
         if (!items_.empty() && !warnedAboutCamera_) {

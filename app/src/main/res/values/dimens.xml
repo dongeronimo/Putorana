@@ -5,4 +5,15 @@
          cutout on top of it, and a literal there would go out of step with the
          layout the first time either changed. -->
     <dimen name="overlay_margin">12dp</dimen>
+
+    <!-- The reconstruction's control bar. Fixed rather than wrap_content because
+         the overflow menu is anchored above it, and a bar that changed height
+         with its content would move the anchor. Tall enough for a 40dp button
+         with room either side. -->
+    <dimen name="recon_bar_height">56dp</dimen>
+
+    <!-- Where the overflow menu's bottom edge sits: the bar, plus a hairline of
+         separation so the two panels do not read as one. Derived from the height
+         above, and it has to be changed with it. -->
+    <dimen name="recon_bar_gap">60dp</dimen>
 </resources>

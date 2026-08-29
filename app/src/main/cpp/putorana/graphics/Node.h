@@ -1,6 +1,7 @@
 #ifndef PUTORANA_GRAPHICS_NODE_H
 #define PUTORANA_GRAPHICS_NODE_H
 
+#include "ArPlane.h"
 #include "Camera.h"
 #include "Light.h"
 #include "Renderable.h"
@@ -83,6 +84,34 @@ public:
 
     std::string name;
 
+    /**
+     * Whether this node and everything under it is DRAWN. Inherited: a false
+     * here hides the whole subtree, however each descendant has this set.
+     *
+     * ## Drawing only, and the "only" is the useful half
+     *
+     * A hidden node still has a transform, still runs its behaviours, still
+     * carries its collider and is still hit by raycasts. Nothing but the mesh
+     * pass reads this. That is what makes it the right switch for a diagnostic
+     * overlay: the reconstruction can be taken off the screen to look at the AR
+     * planes behind it without the tap-to-spawn ray losing the surface it aims
+     * at, which is precisely what detaching the subtree would break.
+     *
+     * ## Why not detach the subtree instead
+     *
+     * Because the state has to survive being toggled back. Detaching means
+     * holding a unique_ptr somewhere, in a world that is destroyed and rebuilt
+     * on every trip to background, and re-parenting hundreds of chunk nodes on
+     * each flip. A bool the traversal already passes over costs nothing and
+     * cannot leave the tree in a half-assembled state.
+     *
+     * The traversal still WALKS a hidden subtree; it only skips collecting from
+     * it. Pruning outright would be the faster thing and it would silently
+     * disable a camera parked under a hidden node, which is a trap worth more
+     * than the handful of pointer chases it would save.
+     * */
+    bool visible = true;
+
     // --- components -------------------------------------------------------
     //
     // Two different storage strategies here, and the reason is not taste.
@@ -136,6 +165,13 @@ public:
      * worked to produce.
      * */
     std::optional<SpaceChunk> spaceChunk;
+
+    /**
+     * Present means this node draws one of ARCore's detected planes, and holds
+     * which one. See ArPlane.h, particularly on why a plane needs an identity
+     * when a chunk of space does not.
+     * */
+    std::optional<ArPlane> arPlane;
 
     /**2 that ties them together cannot express an invisible wall or
      * a decoration you walk through.

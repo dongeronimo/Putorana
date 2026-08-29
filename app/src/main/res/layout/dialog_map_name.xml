@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The name prompt's body. A dialog rather than another in-layout panel, and
+     the reason is the keyboard: see the note at the top of
+     world_ui_open_chisel.xml on where that line is drawn.
+
+     Padded here rather than by the builder so the field lines up with the
+     dialog's own title and buttons, which are inset by the same amount. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:paddingStart="24dp"
+    android:paddingTop="8dp"
+    android:paddingEnd="24dp">
+
+    <!-- textCapSentences and no suggestions: these are job and room names, so a
+         dictionary has nothing useful to offer and autocorrect actively fights
+         a street name.
+
+         maxLength matches MapStore.MAX_NAME_LENGTH, and the validation still
+         runs: this stops the typing, that explains the refusal. -->
+    <EditText
+        android:id="@+id/name"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="@string/recon_name_hint"
+        android:importantForAutofill="no"
+        android:inputType="textCapSentences|textNoSuggestions"
+        android:maxLength="48"
+        android:maxLines="1"
+        android:singleLine="true" />
+
+</FrameLayout>

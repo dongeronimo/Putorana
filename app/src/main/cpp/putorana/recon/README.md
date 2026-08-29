@@ -1220,3 +1220,310 @@ stage as the marching cubes migration identified above as the first good
 candidate. That option did not exist while entire chunks were missing for
 undiagnosed reasons: a smoothing pass would have produced a better looking
 surface and hidden the starvation bug underneath it.
+
+---
+
+# Persistence: saving and loading a scanned room
+
+`MapStore.h` / `MapStore.cpp`. Stage 2 of three toward reopening the same room in
+a later run of the app; stage 1 was the local anchor, stage 3 is geometric
+relocalisation and is not here yet.
+
+## What is written
+
+The voxels, and the frame they are expressed in. The second is the part that is
+easy to leave out and fatal to leave out. Since the local anchor landed, the TSDF
+lives in **anchor space**, and that is the only reason a stored coordinate means
+anything in a later run: ARCore's session origin is wherever the app happened to
+start, so a raw world coordinate saved today points at nothing tomorrow. The
+header says which frame the numbers are in rather than leaving a future reader to
+assume.
+
+Not written: the meshes. Marching cubes is a pure function of the voxels at about
+half a millisecond per chunk, so storing triangles would roughly double the file
+to save a fraction of a second that the remesh budget already spreads over the
+frames after a load.
+
+Chunks that hold **nothing anybody has observed** are dropped. "Holds something"
+is about observation, not about surface: a chunk full of voxels the sensor has
+seen through carries the evidence that there is nothing there, and that evidence
+is what stops a reloaded map from re-growing geometry that carving removed.
+
+## The header, and what a load actually enforces
+
+160 bytes, uncompressed, at a fixed offset, written as a struct with a
+`static_assert` on its size. A version field is there from the first write: the
+format is going to change, four bytes cost nothing now, and the field cannot be
+added later without the first change having to guess whether a file predates it.
+
+Two numbers are **enforced** on load, loudly, naming both sides:
+
+- `chunkVoxels`
+- `voxelMetres`
+
+Those are baked into what the stored coordinates mean. A voxel index at 4 cm and
+one at 2 cm describe different points in space, so there is no reinterpretation
+available, only a quiet wrong answer that looks like a room.
+
+Everything else from `Config` is **recorded and logged but not applied**, and the
+split is deliberate. Truncation distances, weight ceilings and the confidence
+curve are policy for future observations rather than a description of the stored
+data, so the running build's policy wins: a map scanned before a parameter was
+improved keeps being integrated with the improved one. The numbers are in the
+header anyway, because a scan that looks wrong a month later is far easier to
+explain with them than without.
+
+The colour flag is a **warning, not a refusal**. A colourless map loads into a
+colour build as geometry with zero colour weight, which is exactly the state the
+shader already draws with the flat fallback; a colour map loading into a
+colourless build has its colour bytes read and dropped.
+
+## Compression, and the one decision worth arguing about
+
+zlib, one deflate stream for the whole payload rather than one per chunk. Deflate
+because it is in the NDK sysroot and on every Android device, so it costs nothing
+to link and nothing to ship, and because the redundancy here is long runs of
+identical voxels, which is what deflate is already good at. One stream because
+adjacent chunks of a room are highly alike and a stream per chunk would restart
+the dictionary every 48 KiB.
+
+The chunk payload is **split into planes**: all SDFs, then all weights, then all
+colours. In memory a `DistVoxel` is `{sdf, weight}`, so dumping the vector would
+be one memcpy, and this costs an extra pass. It exists because interleaved, an
+observed voxel is 4 bytes that vary next to 4 bytes that are usually the same
+saturated weight, and a matcher looking for repeats of at least three bytes finds
+almost nothing in that. Split, the weight plane becomes a long run of one value
+and costs about nothing, leaving only the SDFs to encode. Unobserved voxels
+compress either way.
+
+**Measured on a Samsung SM-S731B:** 72 chunks, 3.4 MiB of voxels to 0.5 MiB, a
+ratio of 7.3x, in 114 ms. Loading the same map: 32 ms.
+
+The next lever, if that is ever not enough, is a byte-plane shuffle within the SDF
+plane; float exponents repeat far more than mantissas do. Not done, because the
+ratio is logged on every save and the argument can be had with a number.
+
+## Threads, and what a save costs
+
+`Save` and `Load` are render thread only, like everything else that touches
+`Reconstruction`. So a save holds the render thread for its whole duration and
+**the camera image is frozen** for those ~114 ms. That is not an ANR, and it is
+the cheaper trade: the voxels are unlocked precisely because only that thread
+touches them, so a background save would need either a lock on the integration
+hot path or a full copy of the map to hand over.
+
+`OpenName` and `Forget` are the exceptions and take the one mutex in this
+namespace, so that the overlay can ask what is open while the render thread is
+rendering. Which map is open lives here rather than in the activity because its
+lifetime has to be the **voxels'** lifetime: process scoped, surviving activity
+recreation, not surviving process death. Saved instance state has exactly the
+opposite lifetime, so a copy in a Bundle would come back after a kill naming a
+map whose contents are gone.
+
+## Writing is atomic
+
+To `path + ".part"`, then `rename`. An interrupted save leaves a `.part` behind
+instead of a truncated map where a good one used to be, a listing on another
+thread never sees half a room, and an overwrite keeps the old map intact until
+the new one is complete. A scan is a site visit and the site is not next door.
+
+## How to test a load, without looking at anything
+
+This is the part that is easy to get wrong, because the obvious test does not
+work. **A correctly loaded map appears in the wrong place, every time**, and that
+is not a bug in this file. A load lands the map in the current session's anchor
+frame, which differs from the frame it was saved in by an arbitrary yaw and an
+arbitrary offset: ARCore's world frame is gravity aligned, but its heading is set
+by wherever the phone happened to be pointing when the session started. Closing
+that gap is stage 3.
+
+So the format is tested by a **fingerprint**, logged on both sides of the round
+trip:
+
+```
+RECONPROBE map fingerprint after saving  "X": digest ..., N chunks, M observed
+    voxels, bounds x[..] y[..] z[..] m in ANCHOR space
+RECONPROBE map fingerprint after loading "X": digest ..., ...
+```
+
+- **digest** - FNV-1a over the raw float and colour bytes of every chunk, summed
+  across chunks rather than chained, because the chunks live in an
+  `unordered_map` whose iteration order differs between two runs of the same
+  program. Chaining would report a difference on every load and be worse than
+  useless. Hashing the raw bytes is exact rather than approximate: the format
+  writes those same bytes, so there is no tolerance to choose and no way for a
+  near miss to pass.
+- **bounds** - of observed voxels, in metres, in the map's own frame. This is what
+  makes an axis swap visible without a screen: a room that is wide in x and short
+  in y would come back the other way round.
+
+### The procedure
+
+1. Scan anything. It does not have to be a good scan, or a lit room.
+2. Save it. Note the digest and bounds.
+3. Open it. Compare.
+
+Equal digests mean the bytes came back exactly, and anything wrong on screen is
+then **placement**, which is stage 3's problem. Different digests mean the format
+is at fault, and the bounds say which axis.
+
+Save-then-load is the right order, and load-then-save is not: integration keeps
+running between the two calls, so a save after a load writes the loaded map plus
+whatever the camera fused in the meantime, and the digests legitimately differ.
+
+**Run on 2026-08-11**, same session, save then load:
+
+```
+after saving  "Teste": digest 31eeee4e03c951c8, 72 chunks, 40115 observed voxels,
+              bounds x[-2.86, 1.74] y[-1.94, -0.02] z[-2.58, 0.06] m
+after loading "Teste": digest 31eeee4e03c951c8, 72 chunks, 40115 observed voxels,
+              bounds x[-2.86, 1.74] y[-1.94, -0.02] z[-2.58, 0.06] m
+```
+
+Byte identical. Note the y range: the whole room sits *below* the anchor, which is
+at the camera's height when it was placed. A y/z swap would have put `[-2.58,
+0.06]` on y and `[-1.94, -0.02]` on z.
+
+## A load opens the map READ-ONLY, and that is not caution
+
+The hazard, if it did not: the next frame after a load fuses what the camera sees
+now into the loaded voxels, at the current anchor, which is yawed and offset from
+the one they were built in. Walking around with a loaded map open would overlay a
+second copy of the room at an angle, carving would erode the loaded one wherever
+the sensor now sees through it, and pressing Save would write that merge back over
+the file. Opening a scan would be a way to destroy it.
+
+So `map_store::Load` clears `recon::capture` before the chunks land, and the
+overlay shows a caption saying the camera is not changing this map, beside a
+toggle that turns capture back on. `OpenChiselWorld::UpdateReconstruction` reads
+the flag and skips `Integrate`.
+
+**Only `Integrate` is gated**, and the two things that keep running are not
+oversights:
+
+- `Remesh`, because a load marks every chunk dirty and meshes none of them. With
+  the remesh gated too, a loaded map would never appear at all.
+- the anchor transform on `reconstructionRoot`, so the loaded room stays pinned
+  as ARCore corrects its own estimate of where the anchor is.
+
+`recon::capture` is an `std::atomic<bool>` at process scope, which makes it the
+one thing in this namespace that may be touched off the render thread. The
+overlay's toggle is a UI-thread event and the gate is read once a frame; the worst
+a race can do is fuse one frame more or one frame fewer, which is not a state
+anything can be wrong about. It defaults to ON, because a fresh app is here to
+scan and read-only is a state a LOAD puts it into.
+
+A load also **replaces rather than merges**: `Chisel::Reset` throws away every
+chunk, voxel and mesh that existed before it, and the world rebuild that follows
+drops the nodes holding them. Merging would be meaningless, since the two maps
+are expressed against different anchors and no single frame makes both right.
+
+None of this is a substitute for stage 3. It is what makes stage 2 safe to ship
+without it: the map you opened is the map you saved, until you say otherwise.
+
+---
+
+# Relocalisation: finding the stored room again
+
+Stage 3, issue #14, and the part that carries the product. In progress. What is
+below is what exists and what has already been measured and rejected.
+
+## The frame plumbing, which every method needs
+
+There are now two frames and the difference between them is what relocalisation
+solves for.
+
+- **A**, this session's anchor space, which is where `RelativeTo` puts the camera
+  pose;
+- **M**, the stored map's space, which is the anchor space of whichever session
+  built it.
+
+`Reconstruction::SetMapFromAnchor` holds M-from-A, and setting it is the entire
+effect relocalisation has. Two compositions follow and nothing else changes:
+
+- `Integrate` composes it onto the camera pose, so new observations are fused in
+  M, in register with what is stored, instead of forming a second copy of the
+  room at an angle;
+- `OpenChiselWorld` composes its INVERSE onto the anchor pose when placing
+  `reconstructionRoot`, so the map draws over the real surfaces. Everything
+  parented there follows, including the TSDF collider, so picking needs no
+  changes at all.
+
+Identity for a scan that was never loaded, which degenerates to exactly what the
+code did before this existed. A load resets it to identity, because the transform
+in force described the map being discarded.
+
+`Rigid` is a quaternion and a vector rather than a `mat4`. Between two coordinate
+frames of the same physical room there is no such thing as a scale, so the type
+that cannot express one is the type that says so.
+
+## Manhattan yaw: MEASURED, REJECTED
+
+The plan was to fold wall normals into a quarter turn, take the peak, and get yaw
+up to a 90-degree ambiguity: four candidates, cheap to try. It does not survive
+contact with a real room.
+
+Measured on a bedroom scan, 15465 surface voxels:
+
+```
+by area:        16% of 5.0 m2 of wall within 5 deg of the peak
+by triangle:    13% of 8765 triangles
+uniform noise:  12%
+```
+
+Uniform noise is the bar, not zero: an 11-bin window over 90 one-degree bins
+scores 12% by construction. A peak at 1.33x uniform does not yield four
+candidates, it yields four guesses.
+
+**Two hypotheses were tested, not one.** The obvious suspect was the room; the
+other was the instrument, which counted one normal per mesh VERTEX with no area
+weighting, letting a triangle of teddy bear count for as much as a triangle of
+wall. Weighting by area and taking FACE normals from the triangles instead of the
+field's smoothed per-vertex gradients moved the figure from 13% to 16%. So the
+instrument was genuinely biased, and fixing it did not rescue the method.
+
+The second number in that table is the one that generalises. There is only
+**5 m2 of near-vertical surface** in the whole scan, where a 4 x 3 m room has
+around 20 m2 of wall at chest height, and much of that 5 m2 is the side of a
+piece of furniture rather than a wall. Real rooms are cluttered, and the customer
+here works in bathrooms and kitchens: sinks, cabinets, a toilet, a glass screen.
+None of it is Manhattan and all of it is near-vertical.
+
+Kept as a probe rather than deleted, because it costs one pass over the meshes and
+it is the number that says whether any given room is worth trying it on.
+
+## What replaces it
+
+ARCore plane detection, which this project has never used. A detected plane is by
+definition a large flat region, which is exactly what clutter is not, and ARCore
+builds it from its own tracking history rather than from a snapshot of a noisy
+field.
+
+The shape of the method that follows from that:
+
+1. detect planes in the live session, and store them in the map file at save
+   time. The header already reserves space, and 0-means-absent lets it be used
+   without a version bump; issue #13 anticipated storing the floor plane;
+2. match plane to plane. Floor to floor fixes the vertical translation and
+   confirms both maps are level. Two non-parallel walls fix yaw and the
+   horizontal translation outright, with no search at all;
+3. refine against the stored TSDF. This is where the representation pays: the
+   TSDF **is** a distance field, so the objective is the sum of squared
+   `sdf(T * p)` over query points, minimised over the rigid transform, with the
+   field's own gradient supplying the derivatives. Classical ICP's expensive half
+   is the correspondence search, and there is none to do here;
+4. fall back to correlating the 2D occupancy grids over a full yaw sweep when
+   planes are insufficient, and to offering the candidates to the user when the
+   geometry is genuinely ambiguous.
+
+`MapShape` already produces the floor height and the floor plan for step 4. Its
+floor detection is a height histogram and reports only 6 to 8% confidence, which
+is weak; ARCore's planes are expected to replace that too, with the histogram
+demoted to confirming the plane rather than finding it.
+
+## When it runs
+
+When the user turns capture back ON with a map open. That is the moment the
+question becomes urgent rather than interesting: until then the map is read-only
+and its frame does not matter, and from then on every fused frame lands in
+whatever frame is in force.

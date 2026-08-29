@@ -17,6 +17,7 @@
 #include <glm/glm.hpp>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -66,6 +67,28 @@ private:
 
     /** Uploads whatever UpdateReconstruction marked. Render only: needs the slot. */
     void UploadDirtyChunks(uint32_t frameIndex);
+
+    /**
+     * Brings the plane nodes into line with what ARCore published this frame:
+     * one node per live plane, its polygon turned into triangles, and the nodes
+     * of planes that have died retired to the pool.
+     *
+     * Separate from UpdateReconstruction rather than folded into it, because the
+     * two answer to different things. That one is gated on the reconstruction
+     * existing and on capture being on; planes keep arriving whether or not
+     * anything is being fused, and looking at them with capture off is the
+     * normal way to use them.
+     *
+     * Like UpdateReconstruction it runs in Update because it CREATES nodes, and
+     * like it, the GPU upload has to wait for Render.
+     * */
+    void UpdatePlanes(const ar::CameraFrame& frame);
+
+    /** Uploads whatever UpdatePlanes built. Render only, same reason as chunks. */
+    void UploadPlanes(uint32_t frameIndex);
+
+    /** The three plane materials, one per ARCore plane kind. */
+    bool CreatePlaneMaterials(std::string& error);
 
     /**
      * The marker asset and the behaviour that puts it down. Only reached on the
@@ -211,6 +234,106 @@ private:
      * node needing to be rewritten in step.
      * */
     graphics::Node* reconstructionRoot = nullptr;
+
+    /**
+     * The node every AR plane hangs from, carrying the anchor's pose and nothing
+     * else.
+     *
+     * ## Why this is not reconstructionRoot, which looks identical today
+     *
+     * It carries `worldFromAnchor`, while reconstructionRoot carries
+     * `worldFromAnchor * mapFromAnchor⁻¹`. Those are the same transform for as
+     * long as `mapFromAnchor` is identity, which is every session that has not
+     * relocalised, which is currently all of them. They stop being the same the
+     * moment issue 14 lands, and the difference is the whole point.
+     *
+     * A plane is something ARCore found in THIS session, so it belongs in this
+     * session's anchor frame. A chunk belongs to the loaded map's frame. When
+     * relocalisation is right the two coincide on screen because the map has been
+     * placed onto the room the planes were measured in; when it is wrong they
+     * pull apart, and watching them pull apart is the readout. Parenting the
+     * planes to reconstructionRoot would drag them along with whatever
+     * relocalisation decided and destroy exactly that signal.
+     * */
+    graphics::Node* anchorRoot = nullptr;
+
+    // --- the AR planes --------------------------------------------------------
+
+    /**
+     * One node per plane ARCore is tracking, found by the plane's id.
+     *
+     * A cache like chunkNodes, and dying with the Device the same way, but swept
+     * rather than accumulated: ARCore merges planes, and a plane it has subsumed
+     * is gone permanently. See graphics::ArPlane.
+     * */
+    struct PlaneNode {
+        graphics::Node* node = nullptr;
+        graphics::Mesh* mesh = nullptr;
+
+        /**
+         * The triangles, built in Update and uploaded in Render.
+         *
+         * Held here rather than re-derived at upload time like a chunk's,
+         * because the source is gone by then: the polygon belongs to
+         * ar::CameraFrame, which is only valid under the subsystem's frame guard,
+         * and Update is what holds it.
+         *
+         * There is deliberately no uploadsRemaining counter here, and the reason
+         * is worth stating because chunks need one. A chunk is remeshed rarely,
+         * so one write would leave the other frame-in-flight region holding old
+         * geometry, and it has to be written on kFramesInFlight consecutive
+         * frames. A plane is rebuilt from scratch EVERY frame, so every region
+         * gets this frame's geometry within kFramesInFlight frames by
+         * construction, with nothing to remember.
+         * */
+        std::vector<graphics::StaticVertex> vertices;
+        std::vector<uint32_t> indices;
+
+        /** Set by each Update; still false at the end means ARCore dropped it. */
+        bool seen = false;
+    };
+    std::unordered_map<uint64_t, PlaneNode> planeNodes;
+
+    /**
+     * Retired plane entries, node and mesh together, waiting for the next plane
+     * that appears.
+     *
+     * A pool and not a destruction, and this is the one place the implementation
+     * departs from "delete the node and the mesh of a plane that dies". The node
+     * could be destroyed (World::DestroyNode exists and is deferred and safe) but
+     * the mesh could not: World owns meshes in a vector with no way to remove
+     * one, and a Renderable pointing at a mesh that had been removed is the
+     * dangling pointer that ownership design exists to prevent.
+     *
+     * Adding a removal path would buy a VMA free and a VMA allocation every time
+     * ARCore merges two planes, which it does constantly during a scan. Reuse
+     * costs neither, and it is bounded by the largest number of planes seen at
+     * once, which is single digits.
+     * */
+    std::vector<PlaneNode> planePool;
+
+    /**
+     * Four shades for each of the three ar::PlaneKind values, in kind order.
+     * Non-owning; the world owns them.
+     *
+     * Not one per kind, which is what this was first and which did not work: a
+     * room's walls are all the same kind, so they were all the same red, and
+     * ARCore merging two of them looked like nothing happening. The kind picks
+     * the family, the plane's id picks the shade. See CreatePlaneMaterials.
+     * */
+    static constexpr size_t kPlaneMaterialCount = 12;
+    std::array<graphics::Material*, kPlaneMaterialCount> planeMaterials{};
+
+    /**
+     * The largest polygon ARCore has produced so far, in vertices, and how many
+     * were dropped for exceeding kPlanePolygonCapacity.
+     *
+     * The same measurement the chunk histogram is: the capacity below is a guess
+     * until a real room says otherwise, and a mesh capacity is fixed at creation.
+     * */
+    uint32_t largestPolygonVertices = 0;
+    uint32_t planeOverflowCount = 0;
+    uint32_t lastReportedPolygonVertices = 0;
 
     // --- picking ------------------------------------------------------------
 

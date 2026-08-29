@@ -2,6 +2,7 @@ package dev.dongeronimo.arreconstructor
 
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.view.Choreographer
 import android.view.Surface
 import java.util.concurrent.CountDownLatch
@@ -26,6 +27,14 @@ class RenderThread {
 
     private val thread = HandlerThread("PutoranaRender")
     private val handler: Handler
+
+    /**
+     * Where answers go. Only the map calls need one: everything else here is
+     * fire and forget, because whether a world built is a question for logcat
+     * rather than for the UI, while whether a scan was written is the whole
+     * point of the button that asked.
+     */
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** Render thread only. */
     private var choreographer: Choreographer? = null
@@ -94,6 +103,47 @@ class RenderThread {
      */
     fun setWorld(worldId: Int) {
         handler.post { NativeRenderer.setWorld(worldId) }
+    }
+
+    /**
+     * Writes the reconstruction to [path] under [name], and reports back on the
+     * UI thread: null for success, the reason otherwise.
+     *
+     * ## It runs ON the render thread, and that is a real cost
+     *
+     * A save reads every voxel of every chunk and compresses them, which for a
+     * room is megabytes and takes long enough to see. Between the post and the
+     * answer, no frames are drawn: the camera image is frozen. That is not an
+     * ANR -- this is not the UI thread -- but it is visible, and the alternative
+     * is worse than it looks. The voxels are unlocked precisely because only
+     * this thread touches them, so a background save would need either a lock on
+     * the integration hot path or a full copy of the map to hand over. Freezing
+     * the picture for the length of a deliberate button press is the cheaper
+     * trade, and MapStore.cpp logs the milliseconds so the trade can be
+     * revisited with a number.
+     *
+     * [onDone] runs on the UI thread, so it may touch views directly.
+     */
+    fun saveMap(path: String, name: String, onDone: (String?) -> Unit) {
+        handler.post {
+            val error = NativeMap.save(path, name)
+            mainHandler.post { onDone(error) }
+        }
+    }
+
+    /**
+     * Replaces the reconstruction with the map at [path], and reports back on the
+     * UI thread. Same contract as [saveMap].
+     *
+     * The scene does not finish changing when this answers. Native rebuilds the
+     * world, and the chunks are re-meshed at the usual per-frame budget, so the
+     * room fills in over the following second.
+     */
+    fun loadMap(path: String, name: String, onDone: (String?) -> Unit) {
+        handler.post {
+            val error = NativeMap.load(path, name)
+            mainHandler.post { onDone(error) }
+        }
     }
 
     /**

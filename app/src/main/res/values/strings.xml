@@ -10,6 +10,54 @@
     <!-- The per-world overlays. One block per world; see WorldUi. -->
     <string name="hello_world_caption">Spinning cube over a plane. Nothing to drive here.</string>
 
-    <string name="recon_title">Reconstruction</string>
-    <string name="recon_rebuild">Rebuild</string>
+    <!-- The reconstruction's bar and its two panels. -->
+    <string name="recon_save">Save</string>
+    <string name="recon_saving">Saving…</string>
+    <string name="recon_more">More</string>
+    <string name="recon_open">Open saved scan…</string>
+    <string name="recon_rebuild">Rebuild world</string>
+    <string name="recon_unsaved">Unsaved scan</string>
+    <string name="recon_scan">Scan</string>
+    <!-- Says what the switch's off position MEANS, which the switch cannot. -->
+    <string name="recon_read_only">Read only. The camera is not changing this map.</string>
+    <string name="recon_saved_scans">Saved scans</string>
+    <string name="recon_no_scans">Nothing saved yet. Scan a room, then Save.</string>
+    <string name="recon_delete">Delete</string>
+    <string name="recon_opening">Opening…</string>
+    <!-- The render toggles. "AR planes" rather than "planes" because the word on
+         its own reads as a drawing of the room's floor plan, which is a
+         different thing this app is going to end up having. -->
+    <!-- The torch. Not decoration: ARCore's depth is motion stereo, so a dark
+         room produces an empty depth map rather than a noisy one. -->
+    <string name="recon_flash">Torch</string>
+    <string name="recon_flash_refused">The torch could not be turned on</string>
+    <string name="recon_show">Show</string>
+    <string name="recon_show_reconstruction">Reconstruction</string>
+    <string name="recon_show_planes">AR planes</string>
+    <string name="recon_show_camera_feed">Camera</string>
+
+    <!-- Size and date under a scan's name. Both formatted for the locale before
+         they get here, so this only decides the separator. -->
+    <string name="recon_map_detail">%1$s · %2$s</string>
+
+    <!-- Naming a scan. -->
+    <string name="recon_name_title">Name this scan</string>
+    <string name="recon_name_hint">Job or room</string>
+
+    <!-- Both destructive, and both say what will be lost rather than asking a
+         yes/no question about an unnamed thing. -->
+    <string name="recon_overwrite_title">Replace “%1$s”?</string>
+    <string name="recon_overwrite_message">A scan with that name already exists. Saving replaces it, and the old one cannot be recovered.</string>
+    <string name="recon_overwrite_confirm">Replace</string>
+    <string name="recon_delete_title">Delete “%1$s”?</string>
+    <string name="recon_delete_message">This cannot be undone. Scanning the room again means going back to it.</string>
+
+    <!-- Outcomes. Deliberately naming the scan: a save that says only "saved"
+         does not tell the user which of several jobs was just overwritten. -->
+    <string name="recon_saved_toast">Saved “%1$s”</string>
+    <string name="recon_loaded_toast">Opened “%1$s”</string>
+    <string name="recon_deleted_toast">Deleted “%1$s”</string>
+    <string name="recon_delete_failed">Could not delete “%1$s”</string>
+
+    <string name="cancel">Cancel</string>
 </resources>

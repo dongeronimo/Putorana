@@ -89,6 +89,36 @@ class VulkanSurfaceView @JvmOverloads constructor(
         thread.setWorld(world.nativeId)
     }
 
+    /**
+     * Writes the scan, answering on the UI thread. See [RenderThread.saveMap].
+     *
+     * NOT stashed like [setWorld] does when there is no render thread. A world
+     * request is a preference that can wait for a surface; a save is an action
+     * with a button behind it, and replaying it minutes later when the app comes
+     * back to the foreground would write whatever has been scanned by then under
+     * a name the user chose for something else. There is no surface only while
+     * the app is in the background, which is not a moment anyone can press save
+     * in, so this reports rather than queues.
+     */
+    fun saveMap(path: String, name: String, onDone: (String?) -> Unit) {
+        val thread = renderThread
+        if (thread == null) {
+            onDone("the renderer is not running")
+            return
+        }
+        thread.saveMap(path, name, onDone)
+    }
+
+    /** Loads the scan, answering on the UI thread. See [RenderThread.loadMap]. */
+    fun loadMap(path: String, name: String, onDone: (String?) -> Unit) {
+        val thread = renderThread
+        if (thread == null) {
+            onDone("the renderer is not running")
+            return
+        }
+        thread.loadMap(path, name, onDone)
+    }
+
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         // ARCore first, and from THIS thread rather than the render thread. It
         // needs the display rotation, which is a property of the view hierarchy,
